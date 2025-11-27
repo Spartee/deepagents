@@ -1,7 +1,7 @@
 # 🧠🤖Deep Agents
 
-Using an LLM to call tools in a loop is the simplest form of an agent. 
-This architecture, however, can yield agents that are “shallow” and fail to plan and act over longer, more complex tasks. 
+Using an LLM to call tools in a loop is the simplest form of an agent.
+This architecture, however, can yield agents that are “shallow” and fail to plan and act over longer, more complex tasks.
 
 Applications like “Deep Research”, "Manus", and “Claude Code” have gotten around this limitation by implementing a combination of four things:
 a **planning tool**, **sub agents**, access to a **file system**, and a **detailed prompt**.
@@ -18,6 +18,9 @@ a **planning tool**, **sub agents**, access to a **file system**, and a **detail
 # pip
 pip install deepagents
 
+# With Arcade tools (Google Calendar, Gmail, Slack, etc.)
+pip install deepagents[arcade]
+
 # uv
 uv add deepagents
 
@@ -26,6 +29,8 @@ poetry add deepagents
 ```
 
 ## Usage
+
+### With Tavily (Web Search)
 
 (To run the example below, you will need to `pip install tavily-python`).
 
@@ -76,6 +81,39 @@ result = agent.invoke({"messages": [{"role": "user", "content": "What is langgra
 ```
 
 See [examples/research/research_agent.py](examples/research/research_agent.py) for a more complex example.
+
+### With Arcade (External Tools: Calendar, Gmail, Slack)
+
+Arcade.dev provides access to 100+ external tools with built-in OAuth. Set `ARCADE_API_KEY` in your environment ([get one here](https://arcade.dev/)):
+
+```python
+import os
+from deepagents import create_deep_agent, use_arcade_tool, list_arcade_tools
+
+# Create agent with Arcade tools
+agent = create_deep_agent(
+    tools=[use_arcade_tool, list_arcade_tools],
+    system_prompt="""You are a scheduling assistant that helps users manage their calendar.
+
+Use list_arcade_tools() to discover available tools, then use_arcade_tool() to execute them.
+
+Common tools:
+- GoogleCalendar.ListEvents - View calendar events
+- GoogleCalendar.CreateEvent - Schedule meetings
+- Gmail.SendEmail - Send emails
+""",
+)
+
+# Invoke the agent
+result = agent.invoke({
+    "messages": [{"role": "user", "content": "What meetings do I have this week?"}]
+})
+```
+
+Configure via environment variable:
+```bash
+export ARCADE_API_KEY="your_key_here"
+```
 
 The agent created with `create_deep_agent` is just a LangGraph graph - so you can interact with it (streaming, human-in-the-loop, memory, studio)
 in the same way you would any LangGraph agent.
@@ -164,7 +202,7 @@ agent = create_deep_agent(
 ```
 
 ### `middleware`
-`create_deep_agent` is implemented with middleware that can be customized. You can provide additional middleware to extend functionality, add tools, or implement custom hooks. 
+`create_deep_agent` is implemented with middleware that can be customized. You can provide additional middleware to extend functionality, add tools, or implement custom hooks.
 
 ```python
 from langchain_core.tools import tool
@@ -223,7 +261,7 @@ class CompiledSubAgent(TypedDict):
 
 **CompiledSubAgent fields:**
 - **name**: This is the name of the subagent, and how the main agent will call the subagent
-- **description**: This is the description of the subagent that is shown to the main agent  
+- **description**: This is the description of the subagent that is shown to the main agent
 - **runnable**: A pre-built LangGraph graph/agent that will be used as the subagent
 
 #### Using SubAgent
@@ -453,9 +491,37 @@ agent = create_agent(
 )
 ```
 
+### Arcade Tools
+
+Access 100+ external tools via [Arcade.dev](https://arcade.dev), including Google Calendar, Gmail, Slack, GitHub, and more. Arcade handles OAuth authorization automatically.
+
+Add Arcade tools directly to your agent (Tavily-style pattern):
+
+```python
+from deepagents import create_deep_agent, use_arcade_tool, list_arcade_tools
+
+agent = create_deep_agent(
+    tools=[use_arcade_tool, list_arcade_tools],
+    system_prompt="You are a scheduling assistant.",
+)
+```
+
+**Environment Variables:**
+- `ARCADE_API_KEY`: Required API key from https://arcade.dev
+
+**Common Arcade Tools:**
+| Tool | Description |
+|------|-------------|
+| `GoogleCalendar.ListEvents` | List calendar events |
+| `GoogleCalendar.CreateEvent` | Create a new event |
+| `GoogleCalendar.FindTimeSlotsWhenEveryoneIsFree` | Find mutual availability |
+| `Gmail.SendEmail` | Send an email |
+| `Gmail.ListEmails` | Read inbox |
+| `Slack.PostMessage` | Send a message to a channel |
+
 ## Sync vs Async
 
-Prior versions of deepagents separated sync and async agent factories. 
+Prior versions of deepagents separated sync and async agent factories.
 
 `async_create_deep_agent` has been folded in to `create_deep_agent`.
 
