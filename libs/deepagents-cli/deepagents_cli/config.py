@@ -120,7 +120,7 @@ class Settings:
     This class is initialized once at startup and provides access to:
     - Available models and API keys
     - Current project information
-    - Tool availability (e.g., Tavily)
+    - Tool availability (e.g., Tavily, Arcade)
     - File system paths
 
     Attributes:
@@ -129,6 +129,8 @@ class Settings:
         openai_api_key: OpenAI API key if available
         anthropic_api_key: Anthropic API key if available
         tavily_api_key: Tavily API key if available
+        arcade_api_key: Arcade API key if available
+        arcade_toolkits: List of enabled Arcade toolkits
     """
 
     # API keys
@@ -136,6 +138,10 @@ class Settings:
     anthropic_api_key: str | None
     google_api_key: str | None
     tavily_api_key: str | None
+    arcade_api_key: str | None
+
+    # Arcade toolkits configuration
+    arcade_toolkits: list[str]
 
     # Project information
     project_root: Path | None
@@ -155,6 +161,11 @@ class Settings:
         anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
         google_key = os.environ.get("GOOGLE_API_KEY")
         tavily_key = os.environ.get("TAVILY_API_KEY")
+        arcade_key = os.environ.get("ARCADE_API_KEY")
+
+        # Parse Arcade toolkits from environment (comma-separated)
+        arcade_toolkits_env = os.environ.get("ARCADE_TOOLKITS", "")
+        arcade_toolkits = [t.strip() for t in arcade_toolkits_env.split(",") if t.strip()]
 
         # Detect project
         project_root = _find_project_root(start_path)
@@ -164,6 +175,8 @@ class Settings:
             anthropic_api_key=anthropic_key,
             google_api_key=google_key,
             tavily_api_key=tavily_key,
+            arcade_api_key=arcade_key,
+            arcade_toolkits=arcade_toolkits,
             project_root=project_root,
         )
 
@@ -186,6 +199,11 @@ class Settings:
     def has_tavily(self) -> bool:
         """Check if Tavily API key is configured."""
         return self.tavily_api_key is not None
+
+    @property
+    def has_arcade(self) -> bool:
+        """Check if Arcade API key is configured."""
+        return self.arcade_api_key is not None
 
     @property
     def has_project(self) -> bool:

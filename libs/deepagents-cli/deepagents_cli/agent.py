@@ -237,6 +237,38 @@ def _format_fetch_url_description(
     return f"URL: {url}\nTimeout: {timeout}s\n\n⚠️  Will fetch and convert web content to markdown"
 
 
+def _format_external_tool_description(
+    tool_call: ToolCall, _state: AgentState, _runtime: Runtime
+) -> str:
+    """Format use_external_tool tool call for approval prompt."""
+    args = tool_call["args"]
+    tool_name = args.get("tool_name", "unknown")
+    inputs = args.get("inputs", {})
+
+    # Format inputs for display (truncate if too long)
+    inputs_str = str(inputs)
+    if len(inputs_str) > 200:
+        inputs_str = inputs_str[:200] + "..."
+
+    return (
+        f"External Tool: [cyan]{tool_name}[/cyan]\n"
+        f"Inputs: {inputs_str}\n\n"
+        f"⚠️  This will execute an external Arcade tool (may require OAuth authorization)"
+    )
+
+
+def _format_list_external_description(
+    tool_call: ToolCall, _state: AgentState, _runtime: Runtime
+) -> str:
+    """Format list_external_tools tool call for approval prompt."""
+    args = tool_call["args"]
+    toolkit_filter = args.get("toolkit_filter", None)
+
+    if toolkit_filter:
+        return f"List external tools filtered by: {toolkit_filter}"
+    return "List all available external Arcade tools from configured toolkits"
+
+
 def _format_task_description(tool_call: ToolCall, _state: AgentState, _runtime: Runtime) -> str:
     """Format task (subagent) tool call for approval prompt.
 
@@ -312,6 +344,17 @@ def _add_interrupt_on() -> dict[str, InterruptOnConfig]:
         "allowed_decisions": ["approve", "reject"],
         "description": _format_task_description,
     }
+
+    external_tool_interrupt_config: InterruptOnConfig = {
+        "allowed_decisions": ["approve", "reject"],
+        "description": _format_external_tool_description,
+    }
+
+    list_external_interrupt_config: InterruptOnConfig = {
+        "allowed_decisions": ["approve", "reject"],
+        "description": _format_list_external_description,
+    }
+
     return {
         "shell": shell_interrupt_config,
         "execute": execute_interrupt_config,
@@ -320,6 +363,8 @@ def _add_interrupt_on() -> dict[str, InterruptOnConfig]:
         "web_search": web_search_interrupt_config,
         "fetch_url": fetch_url_interrupt_config,
         "task": task_interrupt_config,
+        "use_external_tool": external_tool_interrupt_config,
+        "list_external_tools": list_external_interrupt_config,
     }
 
 

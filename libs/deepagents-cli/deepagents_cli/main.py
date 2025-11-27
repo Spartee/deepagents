@@ -26,6 +26,8 @@ from deepagents_cli.integrations.sandbox_factory import (
 )
 from deepagents_cli.skills import execute_skills_command, setup_skills_parser
 from deepagents_cli.tools import fetch_url, http_request, web_search
+
+# Arcade tools are imported conditionally when API key is available
 from deepagents_cli.ui import TokenTracker, show_help
 
 
@@ -189,6 +191,37 @@ async def simple_cli(
         )
         console.print()
 
+    if settings.has_arcade:
+        if settings.arcade_toolkits:
+            toolkits_str = ", ".join(settings.arcade_toolkits)
+            console.print(
+                f"[green]✓ Arcade tools enabled:[/green] {toolkits_str}",
+                style=COLORS["dim"],
+            )
+        else:
+            console.print(
+                "[yellow]⚠ Arcade API key set but no toolkits configured[/yellow]",
+                style=COLORS["dim"],
+            )
+            console.print(
+                "  Set toolkits: export ARCADE_TOOLKITS=Google,Slack",
+                style=COLORS["dim"],
+            )
+        console.print()
+    else:
+        console.print(
+            "[yellow]⚠ Arcade tools disabled:[/yellow] ARCADE_API_KEY not found.",
+            style=COLORS["dim"],
+        )
+        console.print("  To enable Arcade tools:", style=COLORS["dim"])
+        console.print("    export ARCADE_API_KEY=your_api_key_here", style=COLORS["dim"])
+        console.print("    export ARCADE_TOOLKITS=Google,Slack", style=COLORS["dim"])
+        console.print(
+            "  Get your key at: https://arcade.dev",
+            style=COLORS["dim"],
+        )
+        console.print()
+
     console.print("... Ready to code! What would you like to build?", style=COLORS["agent"])
 
     if sandbox_type:
@@ -292,6 +325,10 @@ async def _run_agent_session(
     tools = [http_request, fetch_url]
     if settings.has_tavily:
         tools.append(web_search)
+    if settings.has_arcade:
+        from deepagents_cli.tools import list_external_tools, use_external_tool
+
+        tools.extend([use_external_tool, list_external_tools])
 
     agent, composite_backend = create_agent_with_config(
         model, assistant_id, tools, sandbox=sandbox_backend, sandbox_type=sandbox_type
