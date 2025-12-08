@@ -1,84 +1,392 @@
-"""Custom tools for the CLI agent.
+"""CLI agent tools: HTTP, web search, and MCP external tools.
 
-Includes:
-- Web search (Tavily)
-- HTTP requests
-- URL fetching
-- Arcade tools (Google Calendar, Gmail, Slack, etc.)
+This module provides the tool functions available to the deepagents CLI agent:
+- MCP tools: Connect to MCP servers (Arcade, custom) for external integrations
+- Web tools: Search and fetch web content
+- HTTP tools: Make HTTP requests
+
+The MCP server (deepagents-mcp) handles tool discovery, selection,
+and execution. This module provides a generic mcp_call interface
+that works with any configured MCP server.
 """
 
+import asyncio
 import json
-import os
 import sys
-import time
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any
 
 import requests
 from markdownify import markdownify
-from tavily import TavilyClient
 
-from deepagents_cli.config import console, settings
+from deepagents_cli.config import console
 
-if TYPE_CHECKING:
-    from arcadepy import Arcade
+# HTTP status code threshold for success (< 400 is success)
+HTTP_ERROR_THRESHOLD = 400
 
-# =============================================================================
-# Tavily Web Search
-# =============================================================================
-
-# Initialize Tavily client if API key is available
-tavily_client = TavilyClient(api_key=settings.tavily_api_key) if settings.has_tavily else None
+# HTTP client cache (only HTTP can be safely cached across async contexts)
+_http_clients: dict[str, Any] = {}
 
 
-def web_search(
-    query: str,
-    max_results: int = 5,
-    topic: Literal["general", "news", "finance"] = "general",
-    include_raw_content: bool = False,
-):
-    """Search the web using Tavily for current information and documentation.
-
-    This tool searches the web and returns relevant results. After receiving results,
-    you MUST synthesize the information into a natural, helpful response for the user.
+def _get_server(server_name: str | None = None) -> Any:
+    """Get server configuration by name.
 
     Args:
-        query: The search query (be specific and detailed)
-        max_results: Number of results to return (default: 5)
-        topic: Search topic type - "general" for most queries, "news" for current events
-        include_raw_content: Include full page content (warning: uses more tokens)
+        server_name: Name of the MCP server. If None, uses the default
+            server (arcade if configured, otherwise the first available).
 
     Returns:
-        Dictionary containing:
-        - results: List of search results, each with:
-            - title: Page title
-            - url: Page URL
-            - content: Relevant excerpt from the page
-            - score: Relevance score (0-1)
-        - query: The original search query
+        MCPServer configuration.
 
-    IMPORTANT: After using this tool:
-    1. Read through the 'content' field of each result
-    2. Extract relevant information that answers the user's question
-    3. Synthesize this into a clear, natural language response
-    4. Cite sources by mentioning the page titles or URLs
-    5. NEVER show the raw JSON to the user - always provide a formatted response
+    Raises:
+        ValueError: If the server is not found or no servers are configured.
     """
-    if tavily_client is None:
-        return {
-            "error": "Tavily API key not configured. Please set TAVILY_API_KEY environment variable.",
-            "query": query,
-        }
+    from deepagents_cli.mcp_config import get_config
+
+    config = get_config()
+
+    if server_name:
+        server = config.get(server_name)
+        if not server:
+            msg = f"MCP server '{server_name}' not found"
+            raise ValueError(msg)
+    else:
+        server = config.get("arcade") or (config.all()[0] if config.all() else None)
+        if not server:
+            msg = "No MCP servers configured"
+            raise ValueError(msg)
+
+    return server
+
+
+async def _call_stdio_tool(server: Any, tool_name: str, arguments: dict) -> dict:
+    """Call a tool on a stdio MCP server.
+
+    Creates a fresh connection for each call to avoid async context issues.
+    The MCP SDK's stdio client uses task groups that cannot cross async boundaries.
+
+    Args:
+        server: Server configuration with command and env.
+        tool_name: Name of the tool to call.
+        arguments: Arguments to pass to the tool.
+
+    Returns:
+        Tool execution result as a dictionary.
+    """
+    from deepagents_mcp import MCPClient, StdioTransport
+
+    transport = StdioTransport(
+        server_command=server.command,
+        env=server.env,
+    )
+    client = MCPClient(transport=transport)
 
     try:
-        return tavily_client.search(
-            query,
-            max_results=max_results,
-            include_raw_content=include_raw_content,
-            topic=topic,
+        return await client.call_tool(tool_name, arguments)
+    finally:
+        await client.close()
+
+
+async def _call_http_tool(server: Any, tool_name: str, arguments: dict) -> dict:
+    """Call a tool on an HTTP MCP server.
+
+    HTTP clients can be cached since they don't use task groups.
+
+    Args:
+        server: Server configuration with url and api_key.
+        tool_name: Name of the tool to call.
+        arguments: Arguments to pass to the tool.
+
+    Returns:
+        Tool execution result as a dictionary.
+    """
+    from deepagents_mcp import HTTPTransport, MCPClient
+
+    # Use cached HTTP client
+    if server.name not in _http_clients:
+        transport = HTTPTransport(
+            url=server.url,
+            api_key=server.api_key,
         )
-    except Exception as e:
-        return {"error": f"Web search error: {e!s}", "query": query}
+        _http_clients[server.name] = MCPClient(transport=transport)
+
+    return await _http_clients[server.name].call_tool(tool_name, arguments)
+
+
+async def _list_stdio_tools(server: Any) -> list[dict]:
+    """List tools on a stdio MCP server."""
+    from deepagents_mcp import MCPClient, StdioTransport
+
+    transport = StdioTransport(
+        server_command=server.command,
+        env=server.env,
+    )
+    client = MCPClient(transport=transport)
+
+    try:
+        return await client.list_tools()
+    finally:
+        await client.close()
+
+
+async def _list_http_tools(server: Any) -> list[dict]:
+    """List tools on an HTTP MCP server."""
+    from deepagents_mcp import HTTPTransport, MCPClient
+
+    if server.name not in _http_clients:
+        transport = HTTPTransport(
+            url=server.url,
+            api_key=server.api_key,
+        )
+        _http_clients[server.name] = MCPClient(transport=transport)
+
+    return await _http_clients[server.name].list_tools()
+
+
+# =============================================================================
+# MCP Tools
+# =============================================================================
+
+
+def list_mcp_servers() -> str:
+    """List all configured MCP servers.
+
+    Returns:
+        JSON string with server list: {"servers": [...], "count": N}
+    """
+    from deepagents_cli.mcp_config import get_config
+
+    servers = [
+        {"name": s.name, "type": s.server_type, "description": s.description}
+        for s in get_config().all()
+    ]
+    return json.dumps({"servers": servers, "count": len(servers)})
+
+
+def list_server_tools(server: str | None = None) -> str:
+    """List tools available on an MCP server using MCP protocol discovery.
+
+    Works with ANY MCP server, not just Arcade. Uses the MCP protocol's
+    built-in tool discovery mechanism.
+
+    Args:
+        server: MCP server name. Defaults to "arcade" or first configured.
+
+    Returns:
+        JSON string with tool list: {"tools": [...], "server": "name", "count": N}
+
+    Examples:
+        >>> # List tools on default (arcade) server
+        >>> list_server_tools()
+
+        >>> # List tools on a custom server
+        >>> list_server_tools(server="my-custom-server")
+    """
+    async def _list() -> str:
+        try:
+            srv = _get_server(server)
+
+            if srv.server_type == "http":
+                tools = await _list_http_tools(srv)
+            else:
+                tools = await _list_stdio_tools(srv)
+
+            return json.dumps({
+                "tools": tools,
+                "server": srv.name,
+                "count": len(tools),
+            })
+        except (RuntimeError, ConnectionError, TimeoutError, ValueError) as e:
+            return json.dumps({"error": str(e), "tools": []})
+
+    return asyncio.run(_list())
+
+
+def mcp_call(
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+    server: str | None = None,
+) -> str:
+    """Call any tool on an MCP server.
+
+    This is the primary interface for external tool execution. It can call
+    any tool on any configured MCP server.
+
+    Args:
+        tool_name: MCP tool to call. For the arcade server, common tools are:
+            - "discover_tools": List available tools
+            - "select_tools": LLM-based server selection
+            - "get_tool_schemas": Get tool input schemas
+            - "execute_tool": Execute an Arcade tool
+        arguments: Arguments to pass to the tool.
+        server: MCP server name. Defaults to "arcade" or first configured.
+
+    Returns:
+        JSON string with the tool result.
+
+    Examples:
+        >>> # Discover tools on arcade server
+        >>> mcp_call("discover_tools", {"server": "GoogleCalendar"})
+
+        >>> # Execute a tool
+        >>> mcp_call("execute_tool", {
+        ...     "tool_name": "GoogleCalendar.CreateEvent",
+        ...     "inputs": {"summary": "Meeting", "start": "..."}
+        ... })
+
+        >>> # Call a custom MCP server
+        >>> mcp_call("my_tool", {"input": "data"}, server="my-server")
+    """
+    arguments = arguments or {}
+
+    async def _run() -> str:
+        try:
+            srv = _get_server(server)
+
+            # Call the appropriate transport
+            if srv.server_type == "http":
+                result = await _call_http_tool(srv, tool_name, arguments)
+            else:
+                result = await _call_stdio_tool(srv, tool_name, arguments)
+
+            # Handle OAuth for execute_tool (Arcade-specific)
+            # Tool name can be "execute_tool" or "DeepagentsArcade_ExecuteTool"
+            is_execute = "execute" in tool_name.lower() and isinstance(result, dict)
+            has_auth = result.get("auth_required") and result.get("auth_url")
+            if is_execute and has_auth:
+                arcade_tool = arguments.get("tool_name", "tool")
+                if _prompt_auth(arcade_tool, result["auth_url"]):
+                    await asyncio.sleep(2)
+                    # Retry after OAuth - need fresh connection for stdio
+                    if srv.server_type == "http":
+                        result = await _call_http_tool(srv, tool_name, arguments)
+                    else:
+                        result = await _call_stdio_tool(srv, tool_name, arguments)
+
+            return json.dumps(result)
+        except (RuntimeError, ConnectionError, TimeoutError, ValueError) as e:
+            return json.dumps({"error": str(e)})
+
+    return asyncio.run(_run())
+
+
+def _prompt_auth(tool_name: str, auth_url: str) -> bool:
+    """Prompt user for OAuth authorization.
+
+    Displays a panel asking the user to complete OAuth in their browser.
+
+    Args:
+        tool_name: Name of the tool requiring authorization.
+        auth_url: OAuth URL to display to the user.
+
+    Returns:
+        True if the user pressed Enter to continue, False otherwise.
+    """
+    from rich import box
+    from rich.panel import Panel
+
+    console.print(
+        Panel(
+            f"[bold yellow]Authorization Required[/bold yellow]\n\n"
+            f"Tool: [cyan]{tool_name}[/cyan]\n\n"
+            f"Visit: [blue underline]{auth_url}[/blue underline]\n\n"
+            "[dim]Complete auth in browser, then press Enter.[/dim]",
+            border_style="yellow",
+            box=box.ROUNDED,
+        )
+    )
+
+    try:
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            char = sys.stdin.read(1)
+            return char in {"\r", "\n"}
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    except (ImportError, AttributeError):
+        # Fallback for non-Unix systems
+        input()
+        return True
+
+
+def has_external_tools() -> bool:
+    """Check if any MCP servers are configured.
+
+    Returns:
+        True if at least one MCP server is available.
+    """
+    from deepagents_cli.mcp_config import get_config
+
+    return len(get_config().all()) > 0
+
+
+def clear_mcp_cache() -> None:
+    """Clear cached MCP clients and reload configuration.
+
+    Call this after modifying ~/.deepagents/mcp_servers.json to
+    pick up the new configuration.
+    """
+    # Clear cached HTTP clients
+    _http_clients.clear()
+
+    from deepagents_cli.mcp_config import reload_config
+
+    reload_config()
+
+
+# =============================================================================
+# Web Search
+# =============================================================================
+
+
+def web_search(query: str, max_results: int = 5) -> dict:
+    """Search the web via Google using the Arcade GoogleSearch tool.
+
+    Args:
+        query: Search query string.
+        max_results: Maximum number of results to return (default: 5).
+
+    Returns:
+        Dictionary with "results" list or "error" message.
+        Each result has "title", "url", and "content" fields.
+    """
+    try:
+        result = json.loads(
+            mcp_call("execute_tool", {
+                "tool_name": "GoogleSearch.Search",
+                "inputs": {"query": query, "n_results": max_results},
+            })
+        )
+
+        if not result.get("success"):
+            return {"error": result.get("error", "Search failed"), "query": query}
+
+        raw = result.get("result", [])
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except json.JSONDecodeError:
+                raw = []
+
+        if isinstance(raw, dict) and "organic_results" in raw:
+            raw = raw["organic_results"]
+
+        results = [
+            {
+                "title": r.get("title", ""),
+                "url": r.get("link", r.get("url", "")),
+                "content": r.get("snippet", r.get("description", "")),
+            }
+            for r in (raw if isinstance(raw, list) else [])
+        ]
+        return {"results": results, "query": query}
+
+    except (json.JSONDecodeError, RuntimeError) as e:
+        return {"error": str(e), "query": query}
 
 
 # =============================================================================
@@ -94,572 +402,90 @@ def http_request(
     params: dict[str, str] | None = None,
     timeout: int = 30,
 ) -> dict[str, Any]:
-    """Make HTTP requests to APIs and web services.
+    """Make an HTTP request.
 
     Args:
-        url: Target URL
-        method: HTTP method (GET, POST, PUT, DELETE, etc.)
-        headers: HTTP headers to include
-        data: Request body data (string or dict)
-        params: URL query parameters
-        timeout: Request timeout in seconds
+        url: The URL to request.
+        method: HTTP method (GET, POST, PUT, DELETE, etc.).
+        headers: Optional request headers.
+        data: Request body - string for raw data, dict for JSON.
+        params: URL query parameters.
+        timeout: Request timeout in seconds.
 
     Returns:
-        Dictionary with response data including status, headers, and content
+        Dictionary with:
+        - success: True if status < 400
+        - status_code: HTTP status code
+        - headers: Response headers
+        - content: Response body (parsed JSON or text)
+        - url: Final URL after redirects
     """
     try:
-        kwargs: dict[str, Any] = {"url": url, "method": method.upper(), "timeout": timeout}
-
-        if headers:
-            kwargs["headers"] = headers
-        if params:
-            kwargs["params"] = params
-        if data:
-            if isinstance(data, dict):
-                kwargs["json"] = data
-            else:
-                kwargs["data"] = data
-
-        response = requests.request(**kwargs)
+        resp = requests.request(
+            method=method.upper(),
+            url=url,
+            headers=headers or {},
+            params=params or {},
+            data=data if isinstance(data, str) else None,
+            json=data if isinstance(data, dict) else None,
+            timeout=timeout,
+        )
 
         try:
-            content = response.json()
-        except Exception:
-            content = response.text
+            content = resp.json()
+        except (json.JSONDecodeError, ValueError):
+            content = resp.text
 
         return {
-            "success": response.status_code < 400,
-            "status_code": response.status_code,
-            "headers": dict(response.headers),
+            "success": resp.status_code < HTTP_ERROR_THRESHOLD,
+            "status_code": resp.status_code,
+            "headers": dict(resp.headers),
             "content": content,
-            "url": response.url,
+            "url": str(resp.url),
         }
 
     except requests.exceptions.Timeout:
         return {
             "success": False,
             "status_code": 0,
-            "headers": {},
-            "content": f"Request timed out after {timeout} seconds",
+            "content": f"Timeout ({timeout}s)",
             "url": url,
         }
     except requests.exceptions.RequestException as e:
-        return {
-            "success": False,
-            "status_code": 0,
-            "headers": {},
-            "content": f"Request error: {e!s}",
-            "url": url,
-        }
-    except Exception as e:
-        return {
-            "success": False,
-            "status_code": 0,
-            "headers": {},
-            "content": f"Error making request: {e!s}",
-            "url": url,
-        }
+        return {"success": False, "status_code": 0, "content": str(e), "url": url}
 
 
 def fetch_url(url: str, timeout: int = 30) -> dict[str, Any]:
-    """Fetch content from a URL and convert HTML to markdown format.
+    """Fetch a URL and convert HTML content to markdown.
 
-    This tool fetches web page content and converts it to clean markdown text,
-    making it easy to read and process HTML content. After receiving the markdown,
-    you MUST synthesize the information into a natural, helpful response for the user.
+    Useful for extracting readable content from web pages.
 
     Args:
-        url: The URL to fetch (must be a valid HTTP/HTTPS URL)
-        timeout: Request timeout in seconds (default: 30)
+        url: The URL to fetch.
+        timeout: Request timeout in seconds.
 
     Returns:
-        Dictionary containing:
-        - success: Whether the request succeeded
-        - url: The final URL after redirects
-        - markdown_content: The page content converted to markdown
+        Dictionary with:
+        - url: Final URL after redirects
+        - markdown_content: HTML converted to markdown
         - status_code: HTTP status code
-        - content_length: Length of the markdown content in characters
+        - content_length: Length of markdown content
 
-    IMPORTANT: After using this tool:
-    1. Read through the markdown content
-    2. Extract relevant information that answers the user's question
-    3. Synthesize this into a clear, natural language response
-    4. NEVER show the raw markdown to the user unless specifically requested
+        On error, returns {"error": "...", "url": "..."}
     """
     try:
-        response = requests.get(
+        resp = requests.get(
             url,
             timeout=timeout,
             headers={"User-Agent": "Mozilla/5.0 (compatible; DeepAgents/1.0)"},
         )
-        response.raise_for_status()
-
-        # Convert HTML content to markdown
-        markdown_content = markdownify(response.text)
-
+        resp.raise_for_status()
+        md = markdownify(resp.text)
         return {
-            "url": str(response.url),
-            "markdown_content": markdown_content,
-            "status_code": response.status_code,
-            "content_length": len(markdown_content),
+            "url": str(resp.url),
+            "markdown_content": md,
+            "status_code": resp.status_code,
+            "content_length": len(md),
         }
-    except Exception as e:
-        return {"error": f"Fetch URL error: {e!s}", "url": url}
-
-
-# =============================================================================
-# Arcade Tools (Google Calendar, Gmail, Slack, etc.)
-# =============================================================================
-
-# Lazy client and credentials initialization
-_arcade_client: "Arcade | None" = None
-_arcade_credentials: dict[str, str] | None = None
-
-
-def _load_arcade_credentials_from_file() -> dict[str, str]:
-    """Load credentials from ~/.arcade/credentials.yaml.
-
-    Returns:
-        Dictionary with 'api_key' and 'user_id' (email).
-
-    Raises:
-        FileNotFoundError: If credentials file doesn't exist.
-        ValueError: If credentials file is malformed.
-    """
-    credentials_path = Path.home() / ".arcade" / "credentials.yaml"
-
-    if not credentials_path.exists():
-        msg = f"Credentials file not found: {credentials_path}"
-        raise FileNotFoundError(msg)
-
-    try:
-        import yaml
-    except ImportError as err:
-        msg = "PyYAML is required to read credentials file. Install with: pip install pyyaml"
-        raise ImportError(msg) from err
-
-    with open(credentials_path) as f:
-        data = yaml.safe_load(f)
-
-    # Extract credentials from YAML structure
-    try:
-        api_key = data["cloud"]["api"]["key"]
-        user_email = data["cloud"]["user"]["email"]
-    except (KeyError, TypeError) as err:
-        msg = f"Malformed credentials file: {credentials_path}"
-        raise ValueError(msg) from err
-
-    return {"api_key": api_key, "user_id": user_email}
-
-
-def _get_arcade_credentials() -> dict[str, str]:
-    """Get Arcade credentials from environment or credentials file.
-
-    Priority:
-    1. ARCADE_API_KEY and ARCADE_USER_ID environment variables
-    2. ~/.arcade/credentials.yaml file
-
-    Returns:
-        Dictionary with 'api_key' and 'user_id'.
-
-    Raises:
-        RuntimeError: If no credentials found.
-    """
-    global _arcade_credentials
-
-    if _arcade_credentials is not None:
-        return _arcade_credentials
-
-    # Try environment variables first
-    api_key = os.environ.get("ARCADE_API_KEY")
-    user_id = os.environ.get("ARCADE_USER_ID", "default")
-
-    if api_key:
-        _arcade_credentials = {"api_key": api_key, "user_id": user_id}
-        return _arcade_credentials
-
-    # Fall back to credentials file
-    try:
-        _arcade_credentials = _load_arcade_credentials_from_file()
-        return _arcade_credentials
-    except FileNotFoundError:
-        msg = (
-            "ARCADE_API_KEY not set and ~/.arcade/credentials.yaml not found. "
-            "Either set ARCADE_API_KEY or run `arcade login`."
-        )
-        raise RuntimeError(msg) from None
-    except (ImportError, ValueError) as e:
-        raise RuntimeError(str(e)) from None
-
-
-def _get_arcade_client() -> "Arcade":
-    """Get or create the Arcade client (lazy initialization)."""
-    global _arcade_client
-
-    if _arcade_client is None:
-        try:
-            from arcadepy import Arcade
-        except ImportError as err:
-            msg = "arcadepy is required. Install with: pip install arcadepy"
-            raise RuntimeError(msg) from err
-
-        credentials = _get_arcade_credentials()
-        _arcade_client = Arcade(api_key=credentials["api_key"])
-
-    return _arcade_client
-
-
-def _get_arcade_user_id() -> str:
-    """Get the default user ID from credentials.
-
-    Returns:
-        User ID (email from credentials file or ARCADE_USER_ID env var).
-    """
-    try:
-        credentials = _get_arcade_credentials()
-        return credentials["user_id"]
-    except RuntimeError:
-        return "default"
-
-
-def _prompt_for_arcade_authorization(tool_name: str, auth_url: str) -> bool:
-    """Prompt user to complete OAuth authorization in browser.
-
-    Works on both Unix and Windows terminals.
-
-    Args:
-        tool_name: Name of the tool requiring authorization
-        auth_url: URL for user to complete OAuth flow
-
-    Returns:
-        True if user confirms authorization was completed, False otherwise
-    """
-    from rich import box
-    from rich.panel import Panel
-
-    # Display authorization info
-    console.print(
-        Panel(
-            f"[bold yellow]Authorization Required[/bold yellow]\n\n"
-            f"Tool: [cyan]{tool_name}[/cyan]\n\n"
-            f"Please visit this URL to authorize:\n"
-            f"[blue underline]{auth_url}[/blue underline]\n\n"
-            f"[dim]Complete the authorization in your browser, then confirm below.[/dim]",
-            border_style="yellow",
-            box=box.ROUNDED,
-            padding=(0, 1),
-        )
-    )
-
-    # Try Unix-style raw input first, fall back to simple input
-    try:
-        import termios
-        import tty  # noqa: F401
-
-        return _unix_prompt_selection()
-    except ImportError:
-        # Windows or non-TTY environment
-        return _simple_prompt()
-    except (termios.error, AttributeError):
-        # Non-TTY environment
-        return _simple_prompt()
-
-
-def _unix_prompt_selection() -> bool:
-    """Unix-style arrow key selection prompt."""
-    import termios
-    import tty
-
-    options = ["I completed authorization", "Cancel"]
-    selected = 0
-
-    fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
-
-    try:
-        tty.setraw(fd)
-        sys.stdout.write("\033[?25l")  # Hide cursor
-        sys.stdout.flush()
-
-        first_render = True
-
-        while True:
-            if not first_render:
-                sys.stdout.write("\033[2A\r")  # Move up 2 lines
-
-            first_render = False
-
-            for i, option in enumerate(options):
-                sys.stdout.write("\r\033[K")  # Clear line
-
-                if i == selected:
-                    color = "\033[1;32m" if option == "I completed authorization" else "\033[1;31m"
-                    sys.stdout.write(f"{color}> {option}\033[0m\n")
-                else:
-                    sys.stdout.write(f"\033[2m  {option}\033[0m\n")
-
-            sys.stdout.flush()
-
-            char = sys.stdin.read(1)
-
-            if char == "\x1b":  # ESC sequence
-                next1 = sys.stdin.read(1)
-                next2 = sys.stdin.read(1)
-                if next1 == "[":
-                    if next2 == "B":  # Down
-                        selected = (selected + 1) % len(options)
-                    elif next2 == "A":  # Up
-                        selected = (selected - 1) % len(options)
-            elif char in {"\r", "\n"}:  # Enter
-                sys.stdout.write("\r\n")
-                break
-            elif char == "\x03":  # Ctrl+C
-                sys.stdout.write("\r\n")
-                raise KeyboardInterrupt
-
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-        sys.stdout.write("\033[?25h")  # Show cursor
-        sys.stdout.flush()
-
-    return selected == 0
-
-
-def _simple_prompt() -> bool:
-    """Simple fallback prompt for Windows/non-TTY environments."""
-    console.print("\n[dim]Press Enter after completing authorization, or 'c' to cancel:[/dim]")
-    response = input().strip().lower()
-    return response != "c"
-
-
-def _extract_arcade_tool_info(tool: Any) -> dict[str, Any]:
-    """Extract tool information into a serializable dict.
-
-    Args:
-        tool: Arcade tool object from API.
-
-    Returns:
-        Dictionary with name, description, and inputs.
-    """
-    # Use qualified_name for full name (e.g., "GoogleCalendar.ListEvents")
-    tool_name = getattr(tool, "qualified_name", "") or getattr(tool, "name", "") or ""
-    tool_info: dict[str, Any] = {
-        "name": tool_name,
-        "description": getattr(tool, "description", "") or "",
-    }
-
-    # Include input parameters if available
-    if hasattr(tool, "input") and tool.input:
-        input_schema = tool.input
-        if hasattr(input_schema, "parameters") and input_schema.parameters:
-            params = []
-            for param in input_schema.parameters:
-                param_info: dict[str, Any] = {
-                    "name": getattr(param, "name", ""),
-                    "required": getattr(param, "required", False),
-                }
-                if hasattr(param, "description") and param.description:
-                    param_info["description"] = param.description
-                if hasattr(param, "value_schema") and param.value_schema:
-                    param_info["type"] = getattr(param.value_schema, "val_type", "string")
-                params.append(param_info)
-            tool_info["inputs"] = params
-
-    return tool_info
-
-
-def list_external_tools(toolkit_filter: str | None = None) -> str:
-    """List available external Arcade tools.
-
-    Use this to discover what Arcade tools are available before calling use_external_tool.
-    Returns tool names, descriptions, and required inputs.
-
-    Args:
-        toolkit_filter: Optional toolkit name to filter (e.g., "GoogleCalendar", "Gmail", "Slack")
-
-    Returns:
-        JSON string with list of available tools, each containing:
-        - name: Full tool name (e.g., "GoogleCalendar.ListEvents")
-        - description: What the tool does
-        - inputs: List of input parameters with name, required, description, type
-
-    Common toolkits:
-        - GoogleCalendar: ListEvents, CreateEvent, UpdateEvent, DeleteEvent
-        - Gmail: SendEmail, ListEmails, WriteDraftEmail
-        - Slack: PostMessage, ListChannels
-    """
-    try:
-        client = _get_arcade_client()
-    except RuntimeError as e:
-        return json.dumps({"error": str(e), "tools": [], "count": 0})
-
-    tools_list = []
-
-    try:
-        # Paginate through all tools
-        offset = 0
-        limit = 100
-
-        while True:
-            if toolkit_filter:
-                page = client.tools.list(toolkit=toolkit_filter, limit=limit, offset=offset)
-            else:
-                page = client.tools.list(limit=limit, offset=offset)
-
-            items = list(page)
-            if not items:
-                break
-
-            for tool in items:
-                tools_list.append(_extract_arcade_tool_info(tool))
-
-            # If fewer than limit, we've reached the end
-            if len(items) < limit:
-                break
-
-            offset += limit
-
-    except Exception as e:
-        return json.dumps({"error": f"Failed to list tools: {e}", "tools": [], "count": 0})
-
-    return json.dumps({
-        "tools": sorted(tools_list, key=lambda x: x["name"]),
-        "count": len(tools_list),
-    })
-
-
-def use_external_tool(
-    tool_name: str,
-    inputs: dict[str, Any] | str,
-    user_id: str | None = None,
-) -> str:
-    """Execute an external Arcade tool by name.
-
-    Use `list_external_tools` first to discover available tools and their inputs.
-    When authorization is required, you'll be prompted to complete OAuth in your browser.
-
-    Args:
-        tool_name: Full tool name (e.g., "GoogleCalendar.ListEvents", "Gmail.SendEmail")
-        inputs: Dictionary of inputs, or JSON string. Check list_external_tools for required inputs.
-        user_id: User ID for authorization tracking. Defaults to email from credentials.
-
-    Returns:
-        JSON string with:
-        - success: bool - Whether execution succeeded
-        - result: Any - The tool's output (if successful)
-        - error: str - Error message (if failed)
-        - auth_required: bool - True if OAuth needed
-        - auth_url: str - URL to authorize (if auth_required)
-
-    Examples:
-        >>> use_external_tool("GoogleCalendar.ListEvents", {
-        ...     "min_end_datetime": "2025-01-01T00:00:00Z",
-        ...     "max_start_datetime": "2025-01-07T23:59:59Z",
-        ... })
-
-        >>> use_external_tool("Gmail.SendEmail", {
-        ...     "to": "user@example.com",
-        ...     "subject": "Hello",
-        ...     "body": "Hi there!"
-        ... })
-    """
-    # Parse inputs if JSON string
-    if isinstance(inputs, str):
-        try:
-            inputs = json.loads(inputs)
-        except json.JSONDecodeError:
-            return json.dumps({"success": False, "error": f"Invalid JSON: {inputs}", "result": None})
-
-    try:
-        client = _get_arcade_client()
-    except RuntimeError as e:
-        return json.dumps({"success": False, "error": str(e), "result": None})
-
-    # Use default user_id from credentials if not provided
-    if user_id is None:
-        user_id = _get_arcade_user_id()
-
-    import arcadepy
-
-    try:
-        result = client.tools.execute(
-            tool_name=tool_name,
-            input=inputs,
-            user_id=user_id,
-        )
-    except arcadepy.PermissionDeniedError:
-        # Need authorization
-        try:
-            auth_response = client.tools.authorize(tool_name=tool_name, user_id=user_id)
-            auth_url = getattr(auth_response, "url", str(auth_response))
-
-            # Prompt user with interactive UI
-            if not _prompt_for_arcade_authorization(tool_name, auth_url):
-                return json.dumps({
-                    "success": False,
-                    "auth_required": True,
-                    "auth_url": auth_url,
-                    "error": "Authorization cancelled",
-                    "result": None,
-                })
-
-            # Wait briefly for auth to propagate
-            console.print("[dim]Verifying authorization...[/dim]")
-            time.sleep(2)
-
-            # Retry execution
-            try:
-                result = client.tools.execute(
-                    tool_name=tool_name,
-                    input=inputs,
-                    user_id=user_id,
-                )
-            except arcadepy.PermissionDeniedError:
-                return json.dumps({
-                    "success": False,
-                    "auth_required": True,
-                    "auth_url": auth_url,
-                    "error": "Authorization not completed. Please try again.",
-                    "result": None,
-                })
-
-        except arcadepy.PermissionDeniedError:
-            # Already have a pending auth request
-            return json.dumps({
-                "success": False,
-                "auth_required": True,
-                "error": "Authorization pending. Complete the OAuth flow and retry.",
-                "result": None,
-            })
-        except Exception as e:
-            return json.dumps({"success": False, "error": f"Failed to get auth URL: {e}", "result": None})
-
-    except Exception as e:
-        return json.dumps({"success": False, "error": f"Execution error: {e}", "result": None})
-
-    # Process result
-    if hasattr(result, "success") and result.success is False:
-        error_msg = "Unknown error"
-        if hasattr(result, "output") and hasattr(result.output, "error"):
-            error_msg = result.output.error
-        return json.dumps({"success": False, "error": error_msg, "result": None})
-
-    # Extract value
-    output_value = None
-    if hasattr(result, "output") and hasattr(result.output, "value"):
-        output_value = result.output.value
-
-    return json.dumps({"success": True, "result": output_value, "error": None}, default=str)
-
-
-def has_arcade_credentials() -> bool:
-    """Check if Arcade credentials are available.
-
-    Returns:
-        True if credentials are available (env var or credentials file), False otherwise.
-    """
-    try:
-        _get_arcade_credentials()
-        return True
-    except RuntimeError:
-        return False
+    except requests.exceptions.RequestException as e:
+        return {"error": str(e), "url": url}

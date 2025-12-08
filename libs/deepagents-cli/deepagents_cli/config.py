@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import dotenv
+import yaml
 from langchain_core.language_models import BaseChatModel
 from rich.console import Console
 
@@ -113,6 +114,28 @@ def _find_project_agent_md(project_root: Path) -> list[Path]:
     return paths
 
 
+def _load_arcade_credentials_from_file() -> tuple[str, str] | None:
+    """Load Arcade credentials from ~/.arcade/credentials.yaml.
+
+    Returns:
+        Tuple of (api_key, user_id) or None if file doesn't exist or is invalid.
+    """
+    credentials_path = Path.home() / ".arcade" / "credentials.yaml"
+
+    if not credentials_path.exists():
+        return None
+
+    try:
+        with credentials_path.open() as f:
+            data = yaml.safe_load(f)
+
+        api_key = data["cloud"]["api"]["key"]
+        user_email = data["cloud"]["user"]["email"]
+        return (api_key, user_email)
+    except (KeyError, TypeError, OSError, yaml.YAMLError):
+        return None
+
+
 @dataclass
 class Settings:
     """Global settings and environment detection for deepagents-cli.
@@ -120,7 +143,7 @@ class Settings:
     This class is initialized once at startup and provides access to:
     - Available models and API keys
     - Current project information
-    - Tool availability (e.g., Tavily, Arcade)
+    - Tool availability (Arcade)
     - File system paths
 
     Attributes:
@@ -128,8 +151,8 @@ class Settings:
 
         openai_api_key: OpenAI API key if available
         anthropic_api_key: Anthropic API key if available
-        tavily_api_key: Tavily API key if available
         arcade_api_key: Arcade API key if available
+        arcade_user_id: Arcade user ID (email) if available
         arcade_toolkits: List of enabled Arcade toolkits
     """
 
@@ -137,8 +160,8 @@ class Settings:
     openai_api_key: str | None
     anthropic_api_key: str | None
     google_api_key: str | None
-    tavily_api_key: str | None
     arcade_api_key: str | None
+    arcade_user_id: str | None
 
     # Arcade toolkits configuration
     arcade_toolkits: list[str]
@@ -160,8 +183,16 @@ class Settings:
         openai_key = os.environ.get("OPENAI_API_KEY")
         anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
         google_key = os.environ.get("GOOGLE_API_KEY")
-        tavily_key = os.environ.get("TAVILY_API_KEY")
+
+        # Arcade credentials: env vars take priority, then credentials file
         arcade_key = os.environ.get("ARCADE_API_KEY")
+        arcade_user = os.environ.get("ARCADE_USER_ID")
+
+        # If env vars not set, try loading from credentials file
+        if not arcade_key:
+            file_creds = _load_arcade_credentials_from_file()
+            if file_creds:
+                arcade_key, arcade_user = file_creds
 
         # Parse Arcade toolkits from environment (comma-separated)
         arcade_toolkits_env = os.environ.get("ARCADE_TOOLKITS", "")
@@ -174,8 +205,8 @@ class Settings:
             openai_api_key=openai_key,
             anthropic_api_key=anthropic_key,
             google_api_key=google_key,
-            tavily_api_key=tavily_key,
             arcade_api_key=arcade_key,
+            arcade_user_id=arcade_user,
             arcade_toolkits=arcade_toolkits,
             project_root=project_root,
         )
@@ -196,14 +227,12 @@ class Settings:
         return self.google_api_key is not None
 
     @property
-    def has_tavily(self) -> bool:
-        """Check if Tavily API key is configured."""
-        return self.tavily_api_key is not None
-
-    @property
     def has_arcade(self) -> bool:
-        """Check if Arcade API key is configured."""
-        return self.arcade_api_key is not None
+        """Check if Arcade credentials are fully configured.
+
+        Requires both API key and user ID (from env vars or credentials file).
+        """
+        return self.arcade_api_key is not None and self.arcade_user_id is not None
 
     @property
     def has_project(self) -> bool:

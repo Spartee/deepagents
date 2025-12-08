@@ -102,6 +102,43 @@ Search for documentation, error solutions, and code examples.
 ### http_request
 Make HTTP requests to APIs (GET, POST, etc.).
 
+### External Tools (MCP)
+Access external services via MCP. The `arcade` server is available when ARCADE_API_KEY is set.
+
+**Functions:**
+- `list_mcp_servers()` - Show configured servers
+- `list_server_tools(server=None)` - Discover tools on any MCP server
+- `mcp_call(tool_name, arguments, server=None)` - Call any MCP tool
+
+**For Arcade server (default):**
+The arcade server wraps 100s of external tools. Use its meta-tools:
+```python
+mcp_call("select_tools", {"task_description": "schedule a meeting"})
+mcp_call("execute_tool", {"tool_name": "GoogleCalendar.CreateEvent", "inputs": {...}})
+```
+
+**For custom MCP servers:**
+```python
+# Discover what tools exist
+list_server_tools(server="my-server")
+# Returns: {"tools": [{"name": "...", "description": "..."}], ...}
+
+# Call tools directly
+mcp_call("my_tool", {"input": "data"}, server="my-server")
+```
+
+**Custom servers:** Add to `~/.deepagents/mcp_servers.json`:
+```json
+{
+  "servers": [
+    {"name": "my-server", "type": "http", "url": "http://localhost:9099"},
+    {"name": "local", "type": "stdio", "command": ["python", "-m", "my_server"]}
+  ]
+}
+```
+
+Tool names are case-sensitive. OAuth prompts appear when needed.
+
 ## Code References
 When referencing code, use format: `file_path:line_number`
 

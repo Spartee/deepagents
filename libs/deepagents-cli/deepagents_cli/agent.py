@@ -91,6 +91,45 @@ def reset_agent(agent_name: str, source_agent: str | None = None) -> None:
     console.print(f"Location: {agent_dir}\n", style=COLORS["dim"])
 
 
+def _get_external_tools_prompt() -> str:
+    """Get the external MCP tools section for the system prompt."""
+    from deepagents_cli.mcp_config import get_config
+
+    servers = get_config().all()
+    if not servers:
+        return ""
+
+    server_list = ", ".join(s.name for s in servers)
+
+    return f"""
+### External Tools (MCP)
+
+You have MCP servers: {server_list}
+
+**For GitHub, Slack, Calendar, Gmail - ALWAYS use MCP tools, never fetch_url.**
+
+**Functions:**
+- `list_mcp_servers()` - Show configured servers
+- `list_server_tools(server=None)` - Discover tools on any MCP server
+- `mcp_call(tool_name, arguments, server=None)` - Call any MCP tool
+
+**For Arcade server (default):**
+The arcade server wraps 100s of external tools. Use its meta-tools:
+```
+mcp_call("select_tools", {{"task_description": "schedule a meeting"}})
+# Returns: {{"server": "GoogleCalendar", "tools": [...], "count": N}}
+
+mcp_call("execute_tool", {{"tool_name": "GoogleCalendar.CreateEvent", "inputs": {{...}}}})
+```
+
+**For custom MCP servers:**
+1. Discover tools: `list_server_tools(server="my-server")`
+2. Call directly: `mcp_call("tool_name", {{...}}, server="my-server")`
+
+Tool names are case-sensitive. OAuth prompts appear when authorization is needed.
+"""
+
+
 def get_system_prompt(assistant_id: str, sandbox_type: str | None = None) -> str:
     """Get the base system prompt for the agent.
 
@@ -169,8 +208,9 @@ When you use the web_search tool:
 6. If the search doesn't find what you need, explain what you found and ask clarifying questions
 
 The user only sees your text responses - not tool results. Always provide a complete, natural language answer after using web_search.
-
-### Todo List Management
+"""
+        + _get_external_tools_prompt()
+        + """### Todo List Management
 
 When using the write_todos tool:
 1. Keep the todo list MINIMAL - aim for 3-6 items maximum
@@ -223,7 +263,7 @@ def _format_web_search_description(
     query = args.get("query", "unknown")
     max_results = args.get("max_results", 5)
 
-    return f"Query: {query}\nMax results: {max_results}\n\n⚠️  This will use Tavily API credits"
+    return f"Query: {query}\nMax results: {max_results}\n\n⚠️  Web search via Arcade GoogleSearch"
 
 
 def _format_fetch_url_description(
@@ -266,7 +306,7 @@ def _format_list_external_description(
 
     if toolkit_filter:
         return f"List external tools filtered by: {toolkit_filter}"
-    return "List all available external Arcade tools from configured toolkits"
+    return "List all available external tools from configured MCP servers"
 
 
 def _format_task_description(tool_call: ToolCall, _state: AgentState, _runtime: Runtime) -> str:

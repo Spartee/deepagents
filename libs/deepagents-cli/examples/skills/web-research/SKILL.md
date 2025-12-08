@@ -1,6 +1,6 @@
 ---
 name: web-research
-description: Use this skill for requests related to web research; it provides a structured approach to conducting comprehensive web research 
+description: Use this skill for requests related to web research; it provides a structured approach to conducting comprehensive web research
 ---
 
 # Web Research Skill
@@ -90,7 +90,7 @@ You have access to:
 ## Research Subagent Configuration
 
 Each subagent you spawn will have access to:
-- **web_search**: Search the web using Tavily (parameters: query, max_results, topic, include_raw_content)
+- **web_search**: Search the web using Arcade GoogleSearch (parameters: query, max_results)
 - **write_file**: Save their findings to the filesystem
 
 ## Best Practices

@@ -6,7 +6,7 @@ The [deepagents](https://github.com/langchain-ai/deepagents) CLI is an open sour
 - **Built-in Tools**: File operations (read, write, edit, glob, grep), shell commands, web search, and subagent delegation
 - **Customizable Skills**: Add domain-specific capabilities through a progressive disclosure skill system
 - **Persistent Memory**: Agent remembers your preferences, coding style, and project context across sessions
-- **Project-Aware**: Automatically detects project roots and loads project-specific configurations 
+- **Project-Aware**: Automatically detects project roots and loads project-specific configurations
 
 <img src="cli-banner.jpg" alt="deep agent" width="100%"/>
 
@@ -51,7 +51,7 @@ deepagents --sandbox modal        # or runloop, daytona
 deepagents --sandbox-id dbx_123   # reuse existing sandbox
 ```
 
-Type naturally as you would in a chat interface. The agent will use its built-in tools, skills, and memory to help you with tasks. 
+Type naturally as you would in a chat interface. The agent will use its built-in tools, skills, and memory to help you with tasks.
 
 ## Built-in Tools
 
@@ -67,7 +67,7 @@ The agent comes with the following built-in tools (always available without conf
 | `grep` | Search for text patterns across files |
 | `shell` | Execute shell commands (local mode) |
 | `execute` | Execute commands in remote sandbox (sandbox mode) |
-| `web_search` | Search the web using Tavily API |
+| `web_search` | Search the web using Arcade GoogleSearch |
 | `fetch_url` | Fetch and convert web pages to markdown |
 | `task` | Delegate work to subagents for parallel execution |
 | `write_todos` | Create and manage task lists for complex work |
@@ -84,7 +84,7 @@ The agent comes with the following built-in tools (always available without conf
 > Each operation will prompt for approval showing the action details. Use `--auto-approve` to skip prompts:
 > ```bash
 > deepagents --auto-approve
-> ``` 
+> ```
 
 ## Agent Configuration
 
@@ -98,9 +98,9 @@ deepagents list
 deepagents create <agent_name>
 ```
 
-## Customization 
+## Customization
 
-There are two primary ways to customize any agent: **memory** and **skills**. 
+There are two primary ways to customize any agent: **memory** and **skills**.
 
 Each agent has its own global configuration directory at `~/.deepagents/<agent_name>/`:
 
@@ -140,14 +140,14 @@ Both global and project configurations are loaded together, allowing you to:
 
 `agent.md` files provide persistent memory that is always loaded at session start. Both global and project-level `agent.md` files are loaded together and injected into the system prompt.
 
-**Global `agent.md`** (`~/.deepagents/agent/agent.md`) 
+**Global `agent.md`** (`~/.deepagents/agent/agent.md`)
   - Your personality, style, and universal coding preferences
   - General tone and communication style
   - Universal coding preferences (formatting, type hints, etc.)
   - Tool usage patterns that apply everywhere
   - Workflows and methodologies that don't change per-project
 
-**Project `agent.md`** (`.deepagents/agent.md` in project root) 
+**Project `agent.md`** (`.deepagents/agent.md` in project root)
   - Project-specific context and conventions
   - Project architecture and design patterns
   - Coding conventions specific to this codebase
@@ -210,7 +210,7 @@ mkdir -p ~/.deepagents/agent/skills
 cp -r examples/skills/web-research ~/.deepagents/agent/skills/
 ```
 
-To manage skills: 
+To manage skills:
 
 ```bash
 # List all skills (global + project)
@@ -235,8 +235,8 @@ deepagents skills info my-tool --project
 To use skills (e.g., the langgraph-docs skill), just type a request relevant to a skill and the skill will be used automatically.
 
 ```bash
-$ deepagents 
-$ "create a agent.py script that implements a LangGraph agent" 
+$ deepagents
+$ "create a agent.py script that implements a LangGraph agent"
 ```
 
 Skills follow Anthropic's [progressive disclosure pattern](https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills) - the agent knows skills exist but only reads full instructions when needed.

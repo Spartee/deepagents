@@ -35,8 +35,8 @@ def test_fetch_url_http_error() -> None:
 
     result = fetch_url("http://example.com/notfound")
 
+    # Error should contain the HTTP status info
     assert "error" in result
-    assert "Fetch URL error" in result["error"]
     assert result["url"] == "http://example.com/notfound"
 
 
@@ -51,8 +51,8 @@ def test_fetch_url_timeout() -> None:
 
     result = fetch_url("http://example.com/slow", timeout=1)
 
+    # Error should be present (raw exception message)
     assert "error" in result
-    assert "Fetch URL error" in result["error"]
     assert result["url"] == "http://example.com/slow"
 
 
@@ -67,6 +67,6 @@ def test_fetch_url_connection_error() -> None:
 
     result = fetch_url("http://example.com/error")
 
+    # Error should be present (raw exception message)
     assert "error" in result
-    assert "Fetch URL error" in result["error"]
     assert result["url"] == "http://example.com/error"

@@ -7,17 +7,19 @@ license = { text = "MIT" }
 requires-python = ">=3.11,<4.0"
 dependencies = [
   "deepagents==0.2.8",
+  "deepagents-mcp>=0.1.0",
   "requests",
   "rich>=13.0.0",
   "prompt-toolkit>=3.0.52",
   "langchain-openai>=0.1.0",
-  "tavily-python",
   "python-dotenv",
+  "pyyaml>=6.0",
   "daytona>=0.113.0",
   "modal>=0.65.0",
   "markdownify>=0.13.0",
   "langchain>=1.0.7",
   "runloop-api-client>=0.69.0",
+  "arcadepy>=1.10.0",
 ]
 
 [project.scripts]
@@ -46,6 +48,7 @@ dev = [
     "pytest-timeout>=2.4.0",
     "pytest-socket>=0.7.0",
     "pytest-asyncio>=1.2.0",
+    "responses>=0.25.8",
 ]
 
 lint = [
@@ -119,3 +122,4 @@ warn_return_any = false
 
 [tool.uv.sources]
 deepagents = { path = "../deepagents" }
+deepagents-mcp = { path = "../deepagents-mcp" }

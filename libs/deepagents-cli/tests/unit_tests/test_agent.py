@@ -122,7 +122,7 @@ def test_format_web_search_description():
 
     assert "Query: python async programming" in description
     assert "Max results: 10" in description
-    assert "⚠️  This will use Tavily API credits" in description
+    assert "⚠️  Web search via Arcade GoogleSearch" in description
 
 
 def test_format_web_search_description_default_max_results():

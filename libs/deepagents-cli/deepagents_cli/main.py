@@ -24,10 +24,11 @@ from deepagents_cli.integrations.sandbox_factory import (
     create_sandbox,
     get_default_working_dir,
 )
+from deepagents_cli.mcp_commands import execute_mcp_command, setup_mcp_parser
 from deepagents_cli.skills import execute_skills_command, setup_skills_parser
-from deepagents_cli.tools import fetch_url, http_request, web_search
+from deepagents_cli.tools import fetch_url, http_request
 
-# Arcade tools are imported conditionally when API key is available
+# web_search and MCP tools are imported conditionally when needed
 from deepagents_cli.ui import TokenTracker, show_help
 
 
@@ -49,11 +50,6 @@ def check_cli_dependencies() -> None:
         import dotenv
     except ImportError:
         missing.append("python-dotenv")
-
-    try:
-        import tavily
-    except ImportError:
-        missing.append("tavily-python")
 
     try:
         import prompt_toolkit
@@ -97,6 +93,9 @@ def parse_args():
 
     # Skills command - setup delegated to skills module
     setup_skills_parser(subparsers)
+
+    # MCP command - setup delegated to mcp_commands module
+    setup_mcp_parser(subparsers)
 
     # Default interactive mode
     parser.add_argument(
@@ -178,48 +177,17 @@ async def simple_cli(
             )
         console.print()
 
-    if not settings.has_tavily:
-        console.print(
-            "[yellow]⚠ Web search disabled:[/yellow] TAVILY_API_KEY not found.",
-            style=COLORS["dim"],
-        )
-        console.print("  To enable web search, set your Tavily API key:", style=COLORS["dim"])
-        console.print("    export TAVILY_API_KEY=your_api_key_here", style=COLORS["dim"])
-        console.print(
-            "  Or add it to your .env file. Get your key at: https://tavily.com",
-            style=COLORS["dim"],
-        )
-        console.print()
+    # Show MCP server status
+    from deepagents_cli.mcp_config import get_config
+    servers = get_config().all()
 
-    if settings.has_arcade:
-        if settings.arcade_toolkits:
-            toolkits_str = ", ".join(settings.arcade_toolkits)
-            console.print(
-                f"[green]✓ Arcade tools enabled:[/green] {toolkits_str}",
-                style=COLORS["dim"],
-            )
-        else:
-            console.print(
-                "[yellow]⚠ Arcade API key set but no toolkits configured[/yellow]",
-                style=COLORS["dim"],
-            )
-            console.print(
-                "  Set toolkits: export ARCADE_TOOLKITS=Google,Slack",
-                style=COLORS["dim"],
-            )
+    if servers:
+        server_names = ", ".join(s.name for s in servers)
+        console.print(f"[green]✓ MCP servers:[/green] {server_names}", style=COLORS["dim"])
         console.print()
     else:
-        console.print(
-            "[yellow]⚠ Arcade tools disabled:[/yellow] ARCADE_API_KEY not found.",
-            style=COLORS["dim"],
-        )
-        console.print("  To enable Arcade tools:", style=COLORS["dim"])
-        console.print("    export ARCADE_API_KEY=your_api_key_here", style=COLORS["dim"])
-        console.print("    export ARCADE_TOOLKITS=Google,Slack", style=COLORS["dim"])
-        console.print(
-            "  Get your key at: https://arcade.dev",
-            style=COLORS["dim"],
-        )
+        console.print("[yellow]⚠ No MCP servers[/yellow]", style=COLORS["dim"])
+        console.print("  export ARCADE_API_KEY=... ARCADE_TOOLKITS=Google,GitHub", style=COLORS["dim"])
         console.print()
 
     console.print("... Ready to code! What would you like to build?", style=COLORS["agent"])
@@ -323,12 +291,19 @@ async def _run_agent_session(
     """
     # Create agent with conditional tools
     tools = [http_request, fetch_url]
-    if settings.has_tavily:
-        tools.append(web_search)
-    if settings.has_arcade:
-        from deepagents_cli.tools import list_external_tools, use_external_tool
 
-        tools.extend([use_external_tool, list_external_tools])
+    # Add MCP tools if any servers are configured
+    from deepagents_cli.tools import has_external_tools
+    if has_external_tools():
+        from deepagents_cli.tools import (
+            list_mcp_servers,
+            list_server_tools,
+            mcp_call,
+            web_search,
+        )
+
+        # MCP tools for external services
+        tools.extend([web_search, list_mcp_servers, list_server_tools, mcp_call])
 
     agent, composite_backend = create_agent_with_config(
         model, assistant_id, tools, sandbox=sandbox_backend, sandbox_type=sandbox_type
@@ -439,6 +414,8 @@ def cli_main() -> None:
             reset_agent(args.agent, args.source_agent)
         elif args.command == "skills":
             execute_skills_command(args)
+        elif args.command == "mcp" or getattr(args, "mcp_command", None):
+            execute_mcp_command(args)
         else:
             # Create session state from args
             session_state = SessionState(auto_approve=args.auto_approve, no_splash=args.no_splash)
