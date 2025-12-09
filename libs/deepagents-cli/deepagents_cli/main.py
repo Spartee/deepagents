@@ -393,6 +393,17 @@ async def main(
             sys.exit(1)
 
 
+def _shutdown_mcp_manager() -> None:
+    """Shutdown the MCP client manager if it was started.
+
+    Called automatically on exit to clean up persistent connections.
+    """
+    from deepagents_cli.mcp_client_manager import MCPClientManager
+
+    if MCPClientManager._instance is not None:
+        MCPClientManager._instance.shutdown()
+
+
 def cli_main() -> None:
     """Entry point for console script."""
     # Fix for gRPC fork issue on macOS
@@ -434,6 +445,9 @@ def cli_main() -> None:
         # Clean exit on Ctrl+C - suppress ugly traceback
         console.print("\n\n[yellow]Interrupted[/yellow]")
         sys.exit(0)
+    finally:
+        # Clean up MCP connections
+        _shutdown_mcp_manager()
 
 
 if __name__ == "__main__":

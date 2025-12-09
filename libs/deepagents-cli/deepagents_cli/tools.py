@@ -8,9 +8,13 @@ This module provides the tool functions available to the deepagents CLI agent:
 The MCP server (deepagents-mcp) handles tool discovery, selection,
 and execution. This module provides a generic mcp_call interface
 that works with any configured MCP server.
+
+MCP Connection Management:
+    Uses MCPClientManager to maintain persistent connections in a
+    background thread. This eliminates the ~3s startup overhead
+    for each tool call by keeping the server process alive.
 """
 
-import asyncio
 import json
 import sys
 from typing import Any
@@ -23,128 +27,21 @@ from deepagents_cli.config import console
 # HTTP status code threshold for success (< 400 is success)
 HTTP_ERROR_THRESHOLD = 400
 
-# HTTP client cache (only HTTP can be safely cached across async contexts)
-_http_clients: dict[str, Any] = {}
-
-
-def _get_server(server_name: str | None = None) -> Any:
-    """Get server configuration by name.
-
-    Args:
-        server_name: Name of the MCP server. If None, uses the default
-            server (arcade if configured, otherwise the first available).
-
-    Returns:
-        MCPServer configuration.
-
-    Raises:
-        ValueError: If the server is not found or no servers are configured.
-    """
-    from deepagents_cli.mcp_config import get_config
-
-    config = get_config()
-
-    if server_name:
-        server = config.get(server_name)
-        if not server:
-            msg = f"MCP server '{server_name}' not found"
-            raise ValueError(msg)
-    else:
-        server = config.get("arcade") or (config.all()[0] if config.all() else None)
-        if not server:
-            msg = "No MCP servers configured"
-            raise ValueError(msg)
-
-    return server
-
-
-async def _call_stdio_tool(server: Any, tool_name: str, arguments: dict) -> dict:
-    """Call a tool on a stdio MCP server.
-
-    Creates a fresh connection for each call to avoid async context issues.
-    The MCP SDK's stdio client uses task groups that cannot cross async boundaries.
-
-    Args:
-        server: Server configuration with command and env.
-        tool_name: Name of the tool to call.
-        arguments: Arguments to pass to the tool.
-
-    Returns:
-        Tool execution result as a dictionary.
-    """
-    from deepagents_mcp import MCPClient, StdioTransport
-
-    transport = StdioTransport(
-        server_command=server.command,
-        env=server.env,
-    )
-    client = MCPClient(transport=transport)
-
-    try:
-        return await client.call_tool(tool_name, arguments)
-    finally:
-        await client.close()
-
-
-async def _call_http_tool(server: Any, tool_name: str, arguments: dict) -> dict:
-    """Call a tool on an HTTP MCP server.
-
-    HTTP clients can be cached since they don't use task groups.
-
-    Args:
-        server: Server configuration with url and api_key.
-        tool_name: Name of the tool to call.
-        arguments: Arguments to pass to the tool.
-
-    Returns:
-        Tool execution result as a dictionary.
-    """
-    from deepagents_mcp import HTTPTransport, MCPClient
-
-    # Use cached HTTP client
-    if server.name not in _http_clients:
-        transport = HTTPTransport(
-            url=server.url,
-            api_key=server.api_key,
-        )
-        _http_clients[server.name] = MCPClient(transport=transport)
-
-    return await _http_clients[server.name].call_tool(tool_name, arguments)
-
-
-async def _list_stdio_tools(server: Any) -> list[dict]:
-    """List tools on a stdio MCP server."""
-    from deepagents_mcp import MCPClient, StdioTransport
-
-    transport = StdioTransport(
-        server_command=server.command,
-        env=server.env,
-    )
-    client = MCPClient(transport=transport)
-
-    try:
-        return await client.list_tools()
-    finally:
-        await client.close()
-
-
-async def _list_http_tools(server: Any) -> list[dict]:
-    """List tools on an HTTP MCP server."""
-    from deepagents_mcp import HTTPTransport, MCPClient
-
-    if server.name not in _http_clients:
-        transport = HTTPTransport(
-            url=server.url,
-            api_key=server.api_key,
-        )
-        _http_clients[server.name] = MCPClient(transport=transport)
-
-    return await _http_clients[server.name].list_tools()
-
 
 # =============================================================================
 # MCP Tools
 # =============================================================================
+
+
+def _get_manager() -> "MCPClientManager":
+    """Get the singleton MCPClientManager instance.
+
+    Returns:
+        MCPClientManager: The manager with persistent connections.
+    """
+    from deepagents_cli.mcp_client_manager import MCPClientManager
+
+    return MCPClientManager.get_instance()
 
 
 def list_mcp_servers() -> str:
@@ -168,6 +65,8 @@ def list_server_tools(server: str | None = None) -> str:
     Works with ANY MCP server, not just Arcade. Uses the MCP protocol's
     built-in tool discovery mechanism.
 
+    Uses persistent connection via MCPClientManager for performance.
+
     Args:
         server: MCP server name. Defaults to "arcade" or first configured.
 
@@ -181,24 +80,26 @@ def list_server_tools(server: str | None = None) -> str:
         >>> # List tools on a custom server
         >>> list_server_tools(server="my-custom-server")
     """
-    async def _list() -> str:
-        try:
-            srv = _get_server(server)
+    try:
+        manager = _get_manager()
+        tools = manager.list_tools(server)
 
-            if srv.server_type == "http":
-                tools = await _list_http_tools(srv)
-            else:
-                tools = await _list_stdio_tools(srv)
+        # Get the actual server name for response
+        from deepagents_cli.mcp_config import get_config
 
-            return json.dumps({
-                "tools": tools,
-                "server": srv.name,
-                "count": len(tools),
-            })
-        except (RuntimeError, ConnectionError, TimeoutError, ValueError) as e:
-            return json.dumps({"error": str(e), "tools": []})
+        config = get_config()
+        srv = config.get(server) if server else None
+        if not srv:
+            srv = config.get("arcade") or (config.all()[0] if config.all() else None)
+        server_name = srv.name if srv else (server or "arcade")
 
-    return asyncio.run(_list())
+        return json.dumps({
+            "tools": tools,
+            "server": server_name,
+            "count": len(tools),
+        })
+    except (RuntimeError, ConnectionError, TimeoutError, ValueError) as e:
+        return json.dumps({"error": str(e), "tools": []})
 
 
 def mcp_call(
@@ -210,6 +111,10 @@ def mcp_call(
 
     This is the primary interface for external tool execution. It can call
     any tool on any configured MCP server.
+
+    Uses persistent connection via MCPClientManager for performance.
+    First call: ~3s (connection setup)
+    Subsequent calls: ~0.5s (reuses connection)
 
     Args:
         tool_name: MCP tool to call. For the arcade server, common tools are:
@@ -236,37 +141,29 @@ def mcp_call(
         >>> # Call a custom MCP server
         >>> mcp_call("my_tool", {"input": "data"}, server="my-server")
     """
+    import time
+
     arguments = arguments or {}
 
-    async def _run() -> str:
-        try:
-            srv = _get_server(server)
+    try:
+        manager = _get_manager()
+        result = manager.call_tool(server, tool_name, arguments)
 
-            # Call the appropriate transport
-            if srv.server_type == "http":
-                result = await _call_http_tool(srv, tool_name, arguments)
-            else:
-                result = await _call_stdio_tool(srv, tool_name, arguments)
+        # Handle OAuth for execute_tool (Arcade-specific)
+        # Tool name can be "execute_tool" or "DeepagentsArcade_ExecuteTool"
+        is_execute = "execute" in tool_name.lower() and isinstance(result, dict)
+        has_auth = result.get("auth_required") and result.get("auth_url")
 
-            # Handle OAuth for execute_tool (Arcade-specific)
-            # Tool name can be "execute_tool" or "DeepagentsArcade_ExecuteTool"
-            is_execute = "execute" in tool_name.lower() and isinstance(result, dict)
-            has_auth = result.get("auth_required") and result.get("auth_url")
-            if is_execute and has_auth:
-                arcade_tool = arguments.get("tool_name", "tool")
-                if _prompt_auth(arcade_tool, result["auth_url"]):
-                    await asyncio.sleep(2)
-                    # Retry after OAuth - need fresh connection for stdio
-                    if srv.server_type == "http":
-                        result = await _call_http_tool(srv, tool_name, arguments)
-                    else:
-                        result = await _call_stdio_tool(srv, tool_name, arguments)
+        if is_execute and has_auth:
+            arcade_tool = arguments.get("tool_name", "tool")
+            if _prompt_auth(arcade_tool, result["auth_url"]):
+                time.sleep(2)  # Wait for user to complete OAuth
+                # Retry after OAuth
+                result = manager.call_tool(server, tool_name, arguments)
 
-            return json.dumps(result)
-        except (RuntimeError, ConnectionError, TimeoutError, ValueError) as e:
-            return json.dumps({"error": str(e)})
-
-    return asyncio.run(_run())
+        return json.dumps(result)
+    except (RuntimeError, ConnectionError, TimeoutError, ValueError) as e:
+        return json.dumps({"error": str(e)})
 
 
 def _prompt_auth(tool_name: str, auth_url: str) -> bool:
@@ -330,10 +227,12 @@ def clear_mcp_cache() -> None:
     Call this after modifying ~/.deepagents/mcp_servers.json to
     pick up the new configuration.
     """
-    # Clear cached HTTP clients
-    _http_clients.clear()
-
+    from deepagents_cli.mcp_client_manager import MCPClientManager
     from deepagents_cli.mcp_config import reload_config
+
+    # Clear the manager's client cache
+    if MCPClientManager._instance is not None:
+        MCPClientManager._instance.clear_cache()
 
     reload_config()
 
