@@ -1,0 +1,250 @@
+# Arcade tool discovery for deepagents
+
+Design for bringing Arcade's `SelectTools` / `UseTool` meta-discovery pattern to
+deepagents, modeled on how [Cade](../../apps/cade) does it.
+
+Target: `deepagents` @ `bebafaa0c` (upstream/main, 2026-07-31), `deepagents` 0.7.1 /
+`deepagents-code` / `deepagents-cli` 0.2.2.
+
+---
+
+## 1. What Cade actually does
+
+Cade does **not** implement `SelectTools`. `Arcade_SelectTools`,
+`Arcade_SearchTools`, and `Arcade_UseTool` arrive as ordinary tools from the
+Arcade cloud MCP server (hub/omni). Everything below is the *client-side*
+scaffolding Cade wraps around them, and it is the part worth porting.
+
+| Piece | Location | Job |
+|---|---|---|
+| `ToolSchemaCache` | `execution/tool_schema_cache.py` | Per-thread on-disk cache (`cache/tool_schemas/{thread_id}.json`) of schemas returned by `SelectTools`, keyed by FQN, carrying `query_id`. Shape-tolerant parser handles `tools`/`results`/`definitions` and both `{function:{…}}` and flat shapes. |
+| `discovered.py` | `tools/search/discovered.py` | Scans message history for successful `SelectTools` / `Local_ToolSchema` results → set of tool names the model already holds full schemas for. Handles OpenAI `tool_calls` and Anthropic `tool_use`/`tool_result` shapes. |
+| Deferral | `tools/manager/composite.py` | `get_tools()` advertises non-builtin tools as **stubs** — real description, `{"type":"object","properties":{}}` params, plus a suffix telling the model to fetch the schema first. Modes `off`/`on`/`auto` (auto = defer once summed schema bytes > 10KB). `Local_*`/`Memory_*` never deferred; `_meta: cade/alwaysLoad` opts out; anything in `discovered` stays full. |
+| Unified search | `tools/search/service.py` | `Local_ToolSchema` searches the MCP schema index **and** the Arcade cache as one surface. Query grammar: `select:A,B` exact, `+term` required, else keyword rank. |
+| Name repair | `ToolSchemaCache.find_candidates()` | Fixes the #1 model error — `UseTool(tool_name="GetUserInfo")` with no toolkit prefix → FQN candidates. Tolerant of `.` vs `_` and `@version`. |
+| Prompt contract | `ai/prompts.py` `_TOOL_DISCOVERY` | Routing rules, `query_id` threading, "pass `@version` verbatim", explicit anti-pattern list. |
+| Result offload | `execution/tool_result_store.py` | Large results → `[EXTERNALIZED_RESULT id=… ]` + summary; fetched via `Local_RetrieveToolResult`. |
+
+The load-bearing insight: **the model should see a small, stable tool surface,
+and schemas should arrive only when a task needs them.** Cade gets there by
+stubbing a known catalog downward. deepagents has no static catalog to stub, so
+the same idea inverts — see §3.
+
+## 2. deepagents extension points (verified on main)
+
+- **`AgentMiddleware.wrap_model_call(request, handler)` / `awrap_model_call`**, with
+  `request.override(tools=[...])`. Precedent: `middleware/_tool_exclusion.py`
+  filters the advertised tool list this exact way; `FilesystemMiddleware` does the
+  same at `filesystem.py:2328`/`2391`. **This is the hook the whole design rests on.**
+- **`AgentMiddleware.tools = [...]`** injects tools (`SubAgentMiddleware.tools = [task_tool]`
+  at `subagents.py:704`, `FilesystemMiddleware` at `filesystem.py:1487`).
+- **`state_schema = MyState(AgentState)` + `before_agent` → state update.** Precedent:
+  `SkillsMiddleware`/`SkillsState`, `MemoryMiddleware`/`MemoryState`.
+- **`SkillsMiddleware` is the closest conceptual precedent in-tree** — progressive
+  disclosure, metadata in the prompt, full body on demand. Deferred tool schemas are
+  the same pattern applied to the tool channel instead of the prompt channel.
+- **`libs/code` already has the MCP substrate**: `langchain-mcp-adapters>=0.3.0`,
+  `MCPSessionManager` with persistent sessions and reconnect, per-server
+  `allowedTools`/`disabledTools` filtering, OAuth via the `mcp_providers/` registry
+  (`base.py` + `github.py` + `slack.py` + `_registry.py`), OAuth UI
+  (`mcp_oauth_ui.py`, `tui/widgets/mcp_login.py`), and a `/mcp` client command.
+
+One structural difference from Cade that simplifies things: deepagents state is
+**LangGraph state — thread-scoped and checkpointed**. The schema cache belongs in
+agent state, not on disk. That deletes the need for `discovered.py` entirely — Cade
+only scans message history because its cache lives out-of-band from the conversation.
+
+## 3. Design
+
+New package `libs/partners/arcade` → `deepagents-arcade`, matching the existing
+`libs/partners/{daytona,modal,quickjs,runloop,vercel}` convention.
+
+### Layer 1 — `ArcadeToolProvider` (transport)
+
+One protocol, two backends:
+
+- **`EngineBackend`** — direct REST via `arcadepy`: `POST /v1/tools/select`,
+  `POST /v1/tools/execute`, `GET /v1/tools/{name}`. For programmatic
+  `create_deep_agent` use and for self-hosted Engines.
+- **`HubBackend`** — connects to `hub.arcade.dev/mcp` as an ordinary MCP server
+  through the existing `MCPSessionManager` and calls `Arcade_SelectTools` /
+  `Arcade_UseTool`. For the CLI path: inherits OAuth, gateway scoping, and
+  per-user auth for free.
+
+Both normalize to one dataclass:
+
+```python
+@dataclass(frozen=True)
+class SelectedTool:
+    fqn: str                      # "Slack.SendMessage@2.3.0"
+    name: str                     # "Slack_SendMessage" (advertised form)
+    description: str
+    input_schema: dict[str, Any]
+    toolkit: str
+    requires_auth: bool
+    query_id: str
+```
+
+Cade's shape-tolerant parsing (`_parse_select_tools_data`, `_extract_tool_name`,
+`_extract_tool_description`, `_extract_tool_parameters`, `_strip_version_suffix`,
+`_method_portion`) ports directly here. It is battle-tested against real
+`SelectTools` payload variation; do not rewrite it.
+
+### Layer 2 — `ArcadeMiddleware` (the core)
+
+```python
+class ArcadeState(AgentState):
+    arcade_catalog: NotRequired[Annotated[dict[str, SelectedToolDict], _merge_catalog]]
+    arcade_promoted: NotRequired[Annotated[list[str], _append_promoted]]
+```
+
+Both keys carry reducers. `_merge_catalog` lets two selections in one turn
+accumulate instead of clobbering; `_append_promoted` moves a re-selected tool to
+the end of the window rather than duplicating it.
+
+The two extra keys this design originally proposed were dropped during
+implementation. `arcade_query_ids` became a field on the cached schema, since
+`query_id` is per-schema, not per-name. `arcade_auth_pending` turned out to be
+dead weight: execute is authoritative about authorization, so caching a prior
+prompt only risks showing the model a stale URL.
+
+Injected tools:
+
+| Tool | Behavior |
+|---|---|
+| `arcade_select_tools(tasks: list[str], limit=5)` | Semantic selection. Writes schemas into `arcade_catalog`, appends names to `arcade_promoted`, returns a **compact digest** — name, one-line description, required params — *not* the full schema. |
+| `arcade_search_tools(query, limit)` | Names + descriptions only, for browsing a domain. Does not promote. |
+| `arcade_use_tool(tool_name, inputs, query_id=None)` | Executes by name. Fallback path, not the primary one. |
+| `arcade_tool_schema(names)` | Re-fetch a schema for something in the catalog that aged out of the promoted window. |
+
+**Promotion** is the mechanism, and the one real departure from Cade:
+
+```python
+def wrap_model_call(self, request, handler):
+    catalog = request.state.get("arcade_catalog", {})
+    promoted = request.state.get("arcade_promoted", [])[-self.max_promoted:]
+    extra = [_as_tool_def(catalog[n]) for n in promoted if n in catalog]
+    return handler(request.override(tools=[*request.tools, *extra]))
+```
+
+After `arcade_select_tools(["post a status update in #eng"])`, the **next** model
+call sees `Slack_SendMessage` as a first-class tool with its real JSON schema. The
+model then calls it directly.
+
+Why this beats routing everything through `UseTool`: the schema is delivered
+through the tool-definition channel, where the model is trained to read schemas,
+instead of as prose inside a tool result. It also deletes four of Cade's five
+documented anti-patterns by construction — no `query_id` threading, no
+"pass `@version` verbatim", no "never invoke a discovered tool by name" (which
+tops Cade's anti-pattern list precisely because the envelope is unnatural), no
+stub-then-fetch round trip.
+
+`arcade_use_tool` stays for three real cases: a tool the model names from memory
+across a summarization boundary, tools evicted from the promoted window, and
+parity when running against `HubBackend`.
+
+**Bounding.** `max_promoted` (default ~16) as an LRU window over `arcade_promoted`.
+Past that, tools remain in `arcade_catalog` and stay reachable via
+`arcade_use_tool` or re-selection. This is the dual of Cade's byte-threshold
+deferral — a promotion budget rather than a stub-everything default.
+
+### Layer 2b — execution (`wrap_tool_call`)
+
+Folded into `ArcadeMiddleware` rather than split into a second middleware. The
+split would have bought nothing: LangChain skips its unknown-tool validation
+only when `wrap_tool_call` is defined on the *same* middleware that adds the
+tools, so separating them would have required both halves to know about each
+other's state anyway.
+
+- **Name repair** — `find_candidates()`, ported from Cade. Bare method name →
+  FQN candidates, `.`/`_` separator tolerance, `@version` stripping. One
+  unambiguous candidate is repaired silently; several produce a "did you mean"
+  error the model can act on. Never a hard failure.
+- **Auth prompts** — Arcade returns `auth_required` + `auth_url`, which reaches
+  the model as an error carrying the URL and an instruction to wait. Raising a
+  LangGraph `interrupt` instead — so the CLI renders sign-in and resumes — is
+  the better end state and is **not implemented**; it needs the host to own the
+  resume, so it belongs with the `libs/code` wiring in Layer 3.
+- **Result size** — delegated to upstream's existing `_overflow_clip.py` and
+  `_message_eviction.py`. Cade's externalized-result store is not reimplemented.
+
+### Layer 3 — wiring
+
+- **Programmatic**: `create_deep_agent(middleware=[ArcadeMiddleware(provider=…)])`.
+- **Skills interop**: `SkillsMiddleware` already parses `allowed-tools` frontmatter
+  (`skills.py:353`). Let a skill name Arcade FQNs there and pre-seed
+  `arcade_promoted` on activation. This is what makes the `arcade-scheduling/SKILL.md`
+  from `sam/external-tools` actually functional.
+- **`libs/code` CLI**: an `arcade` entry in `.mcp.json` via `HubBackend`, plus an
+  `ArcadeProvider(OAuthProvider)` in `mcp_providers/_registry.py` matching
+  `hub.arcade.dev` / `api.arcade.dev`.
+- **Deploy**: `libs/cli/deepagents_cli/deploy/mcp_resolver.py` already resolves MCP
+  servers for deployed agents — hub is just another entry.
+
+### Prompt contract
+
+Port Cade's `_TOOL_DISCOVERY` block minus what promotion makes obsolete. Keep:
+one task per workflow (don't fragment); don't chain Search → Select reflexively;
+re-select when the domain shifts; always check the catalog before claiming a
+capability is unavailable. Drop: `query_id` threading, `@version` verbatim,
+"never invoke by name".
+
+## 4. Migration from the three `sam/*` branches
+
+| Branch | Disposition |
+|---|---|
+| `sam/deepagents` (`deepagents/arcade.py`) | **Becomes Layer 1 `EngineBackend`.** Credential loading, client construction, `_extract_tool_info`, and `auth_url` handling all reuse directly. `list_arcade_tools`' toolkit-listing is replaced by semantic select. |
+| `sam/da-mcp` (`libs/deepagents-mcp`) | **Drop.** Upstream `MCPSessionManager` supersedes it. Salvage only the persistent-connection/background-thread lesson if `MCPSessionManager` turns out to lack it. |
+| `sam/external-tools` (CLI wiring) | **Becomes Layer 3** against `libs/code`. `arcade-scheduling/SKILL.md` carries over unchanged. |
+
+## 5. Risks
+
+1. **Prompt-cache invalidation.** Anthropic caches on a prefix that includes tool
+   definitions; changing the promoted set busts it. Mitigate with append-only
+   ordering inside the window and coordination with `middleware/_prompt_caching.py`.
+   Measure before enabling by default.
+2. **Mid-conversation tool-list churn.** `wrap_model_call` runs per model call so
+   this is supported, but strict-schema providers may object to history referencing
+   a tool no longer advertised. The `arcade_use_tool` fallback covers it.
+3. **Added latency.** Select costs a round trip before the first real action. Cade
+   accepts this. Caching selections in thread state keeps repeat tasks cheap.
+4. **Subagents.** `SubAgentMiddleware` / `AsyncSubAgentMiddleware` spawn children with
+   their own state. Decide whether `arcade_catalog` propagates — probably yes, the
+   parent already paid for discovery. Needs a read of state passing in
+   `middleware/async_subagents.py`.
+
+## 6. Build status
+
+Implemented in `libs/partners/arcade` (`deepagents-arcade`). `make lint`,
+`make test` (57 unit tests), and `ty` all pass; `examples/promotion_demo.py`
+runs the whole loop with no credentials.
+
+| Step | Status |
+|---|---|
+| Layer 1 `EngineProvider` + `SelectedTool` normalization | **Done.** `select`/`search` go to `/v1/tools/select` and `/v1/tools/search`; execute and authorize use typed `arcadepy` resources. Wire contract pinned by stub-client tests. |
+| `StaticProvider` (offline catalog) | **Done.** Not in the original design; added so the loop is testable and demoable without network. |
+| `ArcadeMiddleware` + promotion | **Done.** Verified end-to-end against a real `create_deep_agent` graph with a scripted model. |
+| Name repair, auth prompts, error shaping | **Done**, except auth-as-`interrupt` (see Layer 2b). |
+| `HubBackend` | **Not started.** Protocol seam is in place. |
+| `libs/code` CLI wiring + OAuth provider entry | **Not started.** |
+| Skills `allowed-tools` pre-seeding | **Not started.** |
+| Prompt-cache and token measurement | **Not started.** This is the gate on defaulting promotion on. |
+
+### Verified vs. assumed
+
+Worth being precise, since two claims in this doc rest on different evidence.
+
+**Verified by running it:** promotion (a tool discovered at turn 1 is advertised
+with its real JSON Schema at turn 2 and executes when called by name), the
+promotion window's eviction and recency ordering, name repair, auth-prompt
+surfacing, and the four parse shapes in §1.
+
+**Pinned by tests but not exercised against a live Engine:** `EngineProvider`'s
+request bodies and response normalization. The shapes come from reading
+`mono/apps/engine/internal/api/condex_handlers.go`, and the integration tests in
+`tests/integration_tests/` will confirm them the first time they run with
+`ARCADE_API_KEY` set.
+
+**Still assumed:** everything in §5. In particular risk 4 — whether
+`arcade_catalog` propagates into subagents — is untested; I did not read
+`async_subagents.py`'s state passing.
