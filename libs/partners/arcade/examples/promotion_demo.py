@@ -15,7 +15,15 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from deepagents_arcade import ArcadeMiddleware, SelectedTool, StaticProvider
+from deepagents_arcade import (
+    TOOL_ROLES,
+    ArcadeMiddleware,
+    DiscoveryProfile,
+    SelectedTool,
+    StaticProvider,
+    describe_layers,
+    load_profile,
+)
 
 # --------------------------------------------------------------------------
 # A catalog. In production these come from Condex via the Engine.
@@ -144,20 +152,69 @@ class ScriptedModel(BaseChatModel):
 # --------------------------------------------------------------------------
 
 
+def _banner(title: str) -> None:
+    print("=" * 72)
+    print(title)
+    print("=" * 72)
+
+
+def _print_profile(profile: DiscoveryProfile) -> None:
+    _banner("PROFILE (all model-facing text; no prompt or tool def is in Python)")
+    print(f"version {profile.version}, mode {profile.mode}")
+    print("layers, lowest priority first:")
+    for layer in describe_layers():
+        print(f"  - {layer}")
+    print("roles -> advertised names:")
+    for role in TOOL_ROLES:
+        print(f"  {role:8} -> {profile.name_of(role)}")
+    print()
+
+
+def _print_turns(seen: list[list[str]], meta: set[str], arcade: set[str]) -> None:
+    _banner("WHAT THE MODEL COULD CALL, TURN BY TURN")
+    for turn, names in enumerate(seen, start=1):
+        meta_hit = sorted(n for n in names if n in meta)
+        promoted = sorted(n for n in names if n in arcade)
+        print(f"\nturn {turn}:")
+        print(f"  arcade meta-tools ({len(meta_hit)}): {', '.join(meta_hit)}")
+        if promoted:
+            print(f"  promoted, callable ({len(promoted)}): {', '.join(promoted)}")
+        else:
+            print("  promoted, callable (0): —  <- nothing discovered yet")
+    print()
+
+
+def _print_message(msg: BaseMessage) -> None:
+    if isinstance(msg, HumanMessage):
+        print(f"\n[user]  {msg.content}")
+    elif isinstance(msg, AIMessage):
+        if msg.content:
+            print(f"\n[model] {msg.content}")
+        for call in msg.tool_calls:
+            print(f"        -> {call['name']}({call['args']})")
+    elif isinstance(msg, ToolMessage):
+        body = str(msg.content)
+        if len(body) > 300:  # noqa: PLR2004
+            body = body[:300] + " …"
+        indented = body.replace("\n", "\n        ")
+        print(f"\n[{msg.name}] ({msg.status})\n        {indented}")
+
+
 def main() -> None:
     model = ScriptedModel(script=iter(SCRIPT))
     model.seen_tools = []
 
+    profile = load_profile()
     agent = create_deep_agent(
         model=model,
         middleware=[
             ArcadeMiddleware(
                 provider=StaticProvider(CATALOG, HANDLERS),
+                profile=profile,
                 max_promoted=8,
             )
         ],
     )
-
     result = agent.invoke(
         {
             "messages": [
@@ -166,52 +223,30 @@ def main() -> None:
         }
     )
 
-    arcade_names = {t.name for t in CATALOG}
+    _print_profile(profile)
+    _print_turns(
+        model.seen_tools,
+        {profile.name_of(r) for r in TOOL_ROLES},
+        {t.name for t in CATALOG},
+    )
 
-    print("=" * 72)
-    print("WHAT THE MODEL COULD CALL, TURN BY TURN")
-    print("=" * 72)
-    for turn, names in enumerate(model.seen_tools, start=1):
-        meta = sorted(n for n in names if n.startswith("arcade_"))
-        promoted = sorted(n for n in names if n in arcade_names)
-        print(f"\nturn {turn}:")
-        print(f"  arcade meta-tools ({len(meta)}): {', '.join(meta)}")
-        if promoted:
-            print(f"  promoted, callable ({len(promoted)}): {', '.join(promoted)}")
-        else:
-            print("  promoted, callable (0): —  <- nothing discovered yet")
-
-    print()
-    print("=" * 72)
-    print("TRANSCRIPT")
-    print("=" * 72)
+    _banner("TRANSCRIPT")
     for msg in result["messages"]:
-        if isinstance(msg, HumanMessage):
-            print(f"\n[user]  {msg.content}")
-        elif isinstance(msg, AIMessage):
-            if msg.content:
-                print(f"\n[model] {msg.content}")
-            for call in msg.tool_calls:
-                print(f"        -> {call['name']}({call['args']})")
-        elif isinstance(msg, ToolMessage):
-            body = str(msg.content)
-            if len(body) > 300:  # noqa: PLR2004
-                body = body[:300] + " …"
-            indented = body.replace("\n", "\n        ")
-            print(f"\n[{msg.name}] ({msg.status})\n        {indented}")
-
+        _print_message(msg)
     print()
-    print("=" * 72)
-    print("FINAL STATE")
-    print("=" * 72)
+
+    _banner("FINAL STATE")
     print(f"catalog:  {sorted(result.get('arcade_catalog', {}))}")
     print(f"promoted: {result.get('arcade_promoted', [])}")
     print()
+    select_name = profile.name_of("select")
     print(
-        "Note turn 1 offered only the meta-tools. One arcade_select_tools call later,\n"
-        "the concrete Slack tools are ordinary callable tools with their\n"
-        "real schemas —\n"
-        "no execution envelope, no query-id threading."
+        f"Turn 1 offered only the meta-tools. One {select_name} call later, the\n"
+        "concrete Slack tools are ordinary callable tools carrying their real\n"
+        "schemas — no execution envelope, no query-id threading.\n\n"
+        "Every name and message above came from resources/profile.yaml. Renaming\n"
+        f"{select_name} there changes what the model sees, with no code change:\n"
+        "the middleware binds to roles, not names."
     )
 
 

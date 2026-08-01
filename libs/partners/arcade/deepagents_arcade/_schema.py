@@ -103,29 +103,6 @@ class SelectedTool:
             query_id=str(data.get("query_id", "")),
         )
 
-    def digest(self) -> str:
-        """Render a one-line summary for a discovery tool result.
-
-        Selection results deliberately return digests rather than full schemas —
-        the schema reaches the model through the tool-definition channel via
-        promotion, so repeating it here would just burn context twice.
-
-        Returns:
-            A single line: name, required params, and a trimmed description.
-        """
-        required = self.input_schema.get("required")
-        params = ""
-        if isinstance(required, list) and required:
-            params = "(" + ", ".join(str(r) for r in required) + ")"
-        summary = " ".join(self.description.split())
-        if len(summary) > _DIGEST_DESC_LIMIT:
-            summary = summary[: _DIGEST_DESC_LIMIT - 1].rstrip() + "…"
-        auth = " [needs authorization]" if self.requires_auth else ""
-        return f"{self.name}{params} — {summary}{auth}"
-
-
-_DIGEST_DESC_LIMIT = 160
-
 
 def _first_str(source: dict[str, Any], *keys: str) -> str:
     """Return the first key present in `source` whose value is a non-empty str."""

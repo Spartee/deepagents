@@ -455,9 +455,72 @@ class TestPromptGuidance:
     def test_guidance_can_be_disabled(self) -> None:
         model = GenericFakeChatModel(messages=iter([AIMessage(content="hi")]))
         model.call_history = []
-        agent = _build_agent(model, system_prompt=None)
+        agent = _build_agent(model, include_system_prompt=False)
 
         agent.invoke({"messages": [HumanMessage(content="hello")]})
 
         system = model.call_history[0]["messages"][0]
         assert "arcade_select_tools" not in system.content
+
+
+class TestSelectionNotes:
+    """A successful selection must not carry miss guidance.
+
+    Regression: `_promote` briefly took one `note` serving both the empty and
+    non-empty cases, so every successful selection trailed "No tools matched".
+    """
+
+    def test_successful_selection_has_no_no_match_text(self) -> None:
+        model = GenericFakeChatModel(
+            messages=iter(
+                [_select_call(["send a slack message"]), AIMessage(content="ok")]
+            )
+        )
+        model.call_history = []
+        agent = _build_agent(model)
+
+        result = agent.invoke({"messages": [HumanMessage(content="slack")]})
+
+        digest = next(
+            m
+            for m in result["messages"]
+            if isinstance(m, ToolMessage) and m.name == "arcade_select_tools"
+        )
+        assert "Slack_SendMessage" in digest.content
+        assert "No tools matched" not in digest.content
+
+    def test_partial_schema_recall_reports_the_unknown_names(self) -> None:
+        """A partial hit must promote what it found *and* flag what it didn't."""
+        model = GenericFakeChatModel(
+            messages=iter(
+                [
+                    _select_call(["send a slack message"], "c1"),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "arcade_tool_schema",
+                                "args": {
+                                    "names": ["Slack_SendMessage", "Notion_CreatePage"]
+                                },
+                                "id": "c2",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="done"),
+                ]
+            )
+        )
+        model.call_history = []
+        agent = _build_agent(model)
+
+        result = agent.invoke({"messages": [HumanMessage(content="go")]})
+
+        recalled = [
+            m
+            for m in result["messages"]
+            if isinstance(m, ToolMessage) and m.name == "arcade_select_tools"
+        ][-1]
+        assert "Slack_SendMessage" in recalled.content
+        assert "Notion_CreatePage" in recalled.content

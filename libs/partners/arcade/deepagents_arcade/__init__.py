@@ -1,9 +1,13 @@
 """Arcade tool discovery for Deep Agents.
 
 Exposes the Arcade catalog to an agent through a small set of meta-tools rather
-than a large static tool list. `arcade_select_tools` turns a plain-English task
-into concrete tools, which then appear as first-class tool definitions on the
-next model call.
+than a large static tool list. Selection turns a plain-English task into
+concrete tools, which then appear as first-class tool definitions on the next
+model call.
+
+Every model-facing string — tool names, descriptions, argument schemas, the
+system prompt, and each runtime message — lives in a `DiscoveryProfile` loaded
+from YAML, not in Python. See `profile.py`.
 
 Example:
     ```python
@@ -19,8 +23,23 @@ Example:
 
 from deepagents_arcade._schema import SelectedTool, SelectedToolDict, parse_tools
 from deepagents_arcade._version import __version__
-from deepagents_arcade.middleware import ArcadeMiddleware, ArcadeState
-from deepagents_arcade.prompts import ARCADE_DISCOVERY_PROMPT
+from deepagents_arcade.middleware import (
+    REQUIRED_TEMPLATES,
+    ArcadeMiddleware,
+    ArcadeState,
+)
+from deepagents_arcade.profile import (
+    PROFILE_ENV_VAR,
+    TOOL_ROLES,
+    Defaults,
+    DiscoveryProfile,
+    MetaTool,
+    ProfileError,
+    ToolRole,
+    describe_layers,
+    load_profile,
+    missing_templates,
+)
 from deepagents_arcade.provider import (
     ArcadeProvider,
     EngineProvider,
@@ -29,15 +48,25 @@ from deepagents_arcade.provider import (
 )
 
 __all__ = [
-    "ARCADE_DISCOVERY_PROMPT",
+    "PROFILE_ENV_VAR",
+    "REQUIRED_TEMPLATES",
+    "TOOL_ROLES",
     "ArcadeMiddleware",
     "ArcadeProvider",
     "ArcadeState",
+    "Defaults",
+    "DiscoveryProfile",
     "EngineProvider",
+    "MetaTool",
+    "ProfileError",
     "SelectedTool",
     "SelectedToolDict",
     "StaticProvider",
     "ToolExecution",
+    "ToolRole",
     "__version__",
+    "describe_layers",
+    "load_profile",
+    "missing_templates",
     "parse_tools",
 ]

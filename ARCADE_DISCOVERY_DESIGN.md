@@ -221,6 +221,7 @@ runs the whole loop with no credentials.
 
 | Step | Status |
 |---|---|
+| Profile: all model-facing text as layered YAML data | **Done.** See §7. |
 | Layer 1 `EngineProvider` + `SelectedTool` normalization | **Done.** `select`/`search` go to `/v1/tools/select` and `/v1/tools/search`; execute and authorize use typed `arcadepy` resources. Wire contract pinned by stub-client tests. |
 | `StaticProvider` (offline catalog) | **Done.** Not in the original design; added so the loop is testable and demoable without network. |
 | `ArcadeMiddleware` + promotion | **Done.** Verified end-to-end against a real `create_deep_agent` graph with a scripted model. |
@@ -248,3 +249,87 @@ request bodies and response normalization. The shapes come from reading
 **Still assumed:** everything in §5. In particular risk 4 — whether
 `arcade_catalog` propagates into subagents — is untested; I did not read
 `async_subagents.py`'s state passing.
+
+
+## 7. Externalizing the content
+
+Follow-up to the original design, which hardcoded the prompt in `prompts.py` and
+the meta-tool definitions in `@tool` docstrings — about 4.8 KB of model-facing
+text compiled into Python.
+
+### What prompted it
+
+Arcade already authors and serves this content. `mono/apps/engine/internal/mcp/
+discovery_skill.go` defines `discoverySkillInstruction`, injected into the MCP
+session's `instructions`, and `BuildInstructions` composes it with
+`gateway.Instructions` — a per-gateway `*string` in the database. The builtin
+tool definitions ship through `tools/list`.
+
+So the package had a second, hand-written copy. And it had already drifted: the
+Engine's text says *"Always pass the query_id from SelectTools to UseTool"*,
+while this package's says to call tools directly by name. Both are right for
+their own execution model, which is exactly why two hand-written sources is a
+bug.
+
+### What changed
+
+**Role indirection.** Code binds to `select` / `search` / `schema` / `execute`,
+never to a tool name. `ArcadeMiddleware` builds each meta-tool from profile data
+via `StructuredTool(args_schema=<dict>)` — the same machinery promotion already
+used for discovered tools — and `_intercept` dispatches on
+`profile.role_of(name)`. Meta-tools and promoted tools now execute through one
+path.
+
+**`DiscoveryProfile`** (`profile.py`) carries the system prompt, the four tool
+definitions, every runtime message template, and the tuning defaults.
+`resources/profile.yaml` is the bundled instance. Templates use
+`string.Template` (`$name`) so JSON braces in prompt text need no escaping.
+
+**Layered loading**, lowest priority first: bundled → `~/.config/arcade/
+deepagents-profile.yaml` → `$ARCADE_DISCOVERY_PROFILE` → arguments to
+`load_profile()`. Layers deep-merge. A server-fetched profile becomes another
+layer with no structural change.
+
+**Mode negotiation.** A profile declares `mode: promotion | envelope`, and the
+loader refuses a mismatch. This is the guard against the drift above: an
+envelope-mode profile served to a promotion-mode client would instruct the model
+to thread `query_id` through a tool that no longer accepts it.
+
+### What deliberately stayed in code
+
+- Endpoint paths and the field-alias lists in `_schema.py` — wire contracts that
+  move with the client version, not the deployment. In config they can silently
+  desync from the parsing code that reads them.
+- `_MAX_TOOL_NAME_LEN`, `_ILLEGAL_CHARS` — provider constraints, not tuning.
+- The bundled profile itself, for cold start and offline use. The honest target
+  was never zero static content; it was one fallback copy that is no longer the
+  source of truth.
+
+### Verification
+
+`tests/unit_tests/test_profile.py` renames all four tools via an overlay and
+replays the full loop — selection, promotion, execution by name, and dispatch
+through the renamed execute tool. A guard test walks the middleware AST and
+fails on any string literal over 60 characters that is not a docstring or an
+exception message.
+
+### Still to do — the server layer
+
+`GET`-ing a profile from the Engine is the remaining half, and it is mostly
+server-side work:
+
+1. Author a **promotion-mode** discovery instruction in the Engine. The existing
+   `discoverySkillInstruction` teaches the envelope model and cannot be reused
+   as-is.
+2. Serve `{version, mode, system_prompt, tools, templates, defaults}`, composed
+   with `gateway.Instructions` the way `BuildInstructions` already does.
+3. Client: fetch once per thread, pin the version for that thread's lifetime —
+   a profile that changes mid-conversation busts the prompt cache — and cache by
+   etag.
+
+**Trust boundary.** Server-supplied prompt text lands in the system message and
+in tool descriptions, and `gateway.Instructions` is user-authored: a gateway
+admin can already inject instructions into every agent using that gateway.
+Consuming it programmatically makes that boundary load-bearing. Pin the origin,
+TLS only, no redirects, and treat the response as configuration rather than
+content.

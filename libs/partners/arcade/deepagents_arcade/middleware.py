@@ -1,21 +1,27 @@
 """Arcade tool discovery middleware.
 
-The model sees a small, fixed set of meta-tools instead of a large catalog.
-`arcade_select_tools` maps a plain-English task onto real tools, and those tools
-then appear as first-class tool definitions on the next model call — the
-*promotion* step.
+The model sees a small, fixed set of meta-tools instead of a large catalog. The
+select tool maps a plain-English task onto real tools, and those tools then
+appear as first-class tool definitions on the next model call — the *promotion*
+step.
 
 Promotion is the whole point. A discovery tool that returned a JSON schema in
 its result would make the model read a schema out of prose. Instead the schema
 is delivered through the tool-definition channel, where models are trained to
-read schemas, and the model calls `Slack_SendMessage(channel=…, text=…)`
-directly. No execution envelope, no query-id threading, no version-string
-handling in the model's head.
+read schemas, and the model calls the tool directly. No execution envelope, no
+query-id threading, no version-string handling in the model's head.
 
-Promoted tools are not registered with the agent's `ToolNode`, so `wrap_tool_call`
-executes them — the pattern LangChain documents for middleware-supplied dynamic
-tools. `arcade_use_tool` remains as an escape hatch for tools that have aged out
-of the promotion window or that the model names from memory.
+This module contains no model-facing text. Tool names, descriptions, argument
+schemas, the system prompt, and every runtime message come from a
+`DiscoveryProfile`; the code binds to *roles* (`select`, `search`, `schema`,
+`execute`) so a profile can rename or reword anything without a code change.
+See `profile.py`.
+
+Both meta-tools and promoted tools execute through `wrap_tool_call`. For
+promoted tools that is a requirement — they are not registered with the agent's
+`ToolNode`, and this is the pattern LangChain documents for middleware-supplied
+dynamic tools. For meta-tools it is a choice: routing both through one path is
+what lets their definitions be pure data rather than decorated functions.
 """
 
 from __future__ import annotations
@@ -24,18 +30,18 @@ import json
 from typing import TYPE_CHECKING, Annotated, Any, NotRequired
 
 from langchain.agents.middleware.types import AgentMiddleware, AgentState
-from langchain.tools import ToolRuntime  # noqa: TC002  # resolved at runtime by @tool
 from langchain_core.messages import SystemMessage, ToolMessage
-from langchain_core.tools import StructuredTool, tool
+from langchain_core.tools import StructuredTool
 from langgraph.types import Command
 
 from deepagents_arcade._names import find_candidates
 from deepagents_arcade._schema import SelectedTool, SelectedToolDict
-from deepagents_arcade.prompts import ARCADE_DISCOVERY_PROMPT
-from deepagents_arcade.provider import (
-    DEFAULT_SEARCH_LIMIT,
-    DEFAULT_SELECT_LIMIT,
-    ArcadeProvider,
+from deepagents_arcade.profile import (
+    TOOL_ROLES,
+    DiscoveryProfile,
+    MetaTool,
+    ToolRole,
+    load_profile,
 )
 
 if TYPE_CHECKING:
@@ -48,10 +54,24 @@ if TYPE_CHECKING:
     )
     from langchain_core.tools import BaseTool
 
-DEFAULT_MAX_PROMOTED = 16
-"""Promoted-tool budget. Bounds how much schema the model carries per call."""
+    from deepagents_arcade.provider import ArcadeProvider
 
-_MAX_CANDIDATE_HINTS = 5
+REQUIRED_TEMPLATES = (
+    "auth_caveat",
+    "auth_required",
+    "did_you_mean",
+    "digest_auth_flag",
+    "digest_line",
+    "digest_params",
+    "empty_output",
+    "no_match",
+    "promotion_result",
+    "search_no_match",
+    "search_result",
+    "tool_error",
+    "unknown_tool",
+)
+"""Templates the middleware renders. `missing_templates` checks a profile."""
 
 
 def _merge_catalog(
@@ -60,8 +80,8 @@ def _merge_catalog(
 ) -> dict[str, SelectedToolDict]:
     """Merge catalog updates, newer entries winning.
 
-    A reducer rather than plain replacement so two `arcade_select_tools` calls
-    issued in the same turn accumulate instead of clobbering each other.
+    A reducer rather than plain replacement so two selections issued in the same
+    turn accumulate instead of clobbering each other.
 
     Args:
         left: Existing catalog, if any.
@@ -112,47 +132,29 @@ class ArcadeState(AgentState):
     """Advertised names to expose as real tools, oldest first."""
 
 
-def _to_structured_tool(
-    selected: SelectedTool,
-    executor: Callable[[str, dict[str, Any]], str],
-) -> StructuredTool:
-    """Build a promoted tool definition from a cached Arcade schema.
+def _unreachable(name: str) -> Callable[..., str]:
+    """Build the placeholder body for a declaration-only tool.
 
-    `StructuredTool` accepts a raw JSON Schema for `args_schema`, so the
-    schema Arcade returned reaches the model unmodified.
-
-    Args:
-        selected: The cached schema to advertise.
-        executor: Fallback callable, used only if this instance is ever
-            invoked directly rather than through `wrap_tool_call`.
-
-    Returns:
-        A tool advertising `selected`'s real input schema.
+    Meta-tools are advertised from profile data and executed in
+    `wrap_tool_call`, so `StructuredTool` never needs a real callable. Failing
+    loudly beats returning something plausible if that ever stops being true.
     """
-    fqn = selected.fqn
 
-    def _run(**inputs: Any) -> str:
-        return executor(fqn, inputs)
-
-    description = selected.description or f"Arcade tool {fqn}."
-    if selected.requires_auth:
-        description += (
-            "\n\nRequires user authorization. If the call returns a sign-in URL, "
-            "give the URL to the user and wait — do not retry until they confirm."
+    def _raise(**_: Any) -> str:
+        msg = (
+            f"{name} should have been handled by ArcadeMiddleware.wrap_tool_call. "
+            f"Reaching its body means the middleware was bypassed."
         )
-    return StructuredTool(
-        name=selected.name,
-        description=description,
-        args_schema=selected.input_schema or {"type": "object", "properties": {}},
-        func=_run,
-    )
+        raise RuntimeError(msg)
+
+    return _raise
 
 
 class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
     """Give an agent semantic access to the Arcade tool catalog.
 
-    Injects `arcade_select_tools`, `arcade_search_tools`, `arcade_use_tool`, and
-    `arcade_tool_schema`. Selection writes schemas into agent state and promotes
+    Injects four meta-tools whose names and descriptions come from the active
+    `DiscoveryProfile`. Selection writes schemas into agent state and promotes
     them, so the following model call sees the concrete tools directly.
 
     Example:
@@ -164,8 +166,16 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
             model="claude-sonnet-5",
             middleware=[ArcadeMiddleware(provider=EngineProvider())],
         )
-        agent.invoke(
-            {"messages": [{"role": "user", "content": "what's on my calendar?"}]}
+        ```
+
+        Reword the prompt without touching code:
+
+        ```python
+        from deepagents_arcade import load_profile
+
+        ArcadeMiddleware(
+            provider=EngineProvider(),
+            profile=load_profile({"system_prompt": "Find tools with $select_tool."}),
         )
         ```
     """
@@ -176,257 +186,95 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
         self,
         *,
         provider: ArcadeProvider,
-        max_promoted: int = DEFAULT_MAX_PROMOTED,
-        select_limit: int = DEFAULT_SELECT_LIMIT,
-        search_limit: int = DEFAULT_SEARCH_LIMIT,
+        profile: DiscoveryProfile | None = None,
+        max_promoted: int | None = None,
+        select_limit: int | None = None,
+        search_limit: int | None = None,
         user_id: str | None = None,
-        system_prompt: str | None = ARCADE_DISCOVERY_PROMPT,
+        include_system_prompt: bool = True,
     ) -> None:
         """Initialize the middleware.
 
         Args:
             provider: Transport for discovery and execution.
+            profile: Content to use. Defaults to `load_profile()`, which layers
+                the bundled profile with any user-config and environment
+                overrides.
             max_promoted: How many discovered tools stay advertised at full
                 fidelity. Beyond this the oldest drop out of the tool list but
-                stay in the catalog, reachable via `arcade_use_tool`.
-            select_limit: Default `top_k` for `arcade_select_tools`.
-            search_limit: Default limit for `arcade_search_tools`.
+                stay in the catalog. Defaults to the profile's value.
+            select_limit: Default `top_k` for selection. Defaults to the
+                profile's value.
+            search_limit: Default limit for search. Defaults to the profile's
+                value.
             user_id: Arcade user identity to execute as. Falls back to the
                 provider's own default.
-            system_prompt: Guidance appended to the system message. Pass `None`
-                to skip — discovery still works, less reliably.
+            include_system_prompt: Append the profile's guidance to the system
+                message. Discovery still works without it, less reliably.
 
         Raises:
             ValueError: If `max_promoted` is not positive.
         """
-        if max_promoted < 1:
-            msg = f"max_promoted must be >= 1, got {max_promoted}"
+        self._profile = profile if profile is not None else load_profile()
+        defaults = self._profile.defaults
+
+        resolved_max = defaults.max_promoted if max_promoted is None else max_promoted
+        if resolved_max < 1:
+            msg = f"max_promoted must be >= 1, got {resolved_max}"
             raise ValueError(msg)
+
         self._provider = provider
-        self._max_promoted = max_promoted
-        self._select_limit = select_limit
-        self._search_limit = search_limit
+        self._max_promoted = resolved_max
+        self._select_limit = (
+            defaults.select_limit if select_limit is None else select_limit
+        )
+        self._search_limit = (
+            defaults.search_limit if search_limit is None else search_limit
+        )
         self._user_id = user_id
-        self._system_prompt = system_prompt
+        self._include_system_prompt = include_system_prompt
         self.tools = self._build_tools()
 
+    @property
+    def profile(self) -> DiscoveryProfile:
+        """The active profile. Useful for diagnostics and tests."""
+        return self._profile
+
     # ------------------------------------------------------------------
-    # Meta-tools
+    # Tool definitions, built from profile data
     # ------------------------------------------------------------------
 
     def _build_tools(self) -> list[BaseTool]:
-        """Construct the four meta-tools exposed to the model."""
-
-        @tool
-        def arcade_select_tools(
-            tasks: list[str],
-            runtime: ToolRuntime[Any, ArcadeState],
-            limit: int | None = None,
-        ) -> Command:
-            """Find the external tools needed for a task, and make them callable.
-
-            The selected tools become available as regular tools on your next
-            turn — call them directly by name. Do not route them through
-            `arcade_use_tool`.
-
-            Write one task per workflow, in plain English, combining its steps
-            ("find the #eng channel id and post a status update"). Use several
-            tasks only when they are genuinely unrelated. Re-select when the
-            domain shifts or the first result missed.
-
-            Args:
-                tasks: Plain-English task descriptions, one per workflow.
-                runtime: Injected tool runtime.
-                limit: Maximum tools per task. Defaults to the configured limit.
-
-            Returns:
-                A digest of the selected tools, which are now callable by name.
-            """
-            found = self._provider.select(tasks, limit or self._select_limit)
-            return self._promote(found, runtime, note=_no_match_hint(tasks))
-
-        @tool
-        def arcade_search_tools(
-            query: str,
-            runtime: ToolRuntime[Any, ArcadeState],
-            limit: int | None = None,
-        ) -> ToolMessage:
-            """Browse the catalog by keyword. Returns names and descriptions only.
-
-            Use this to survey what exists in a domain. It does not make tools
-            callable — `arcade_select_tools` does that. Prefer selecting
-            directly when you already know the task; do not chain search into
-            select reflexively.
-
-            Args:
-                query: Free-form query.
-                runtime: Injected tool runtime.
-                limit: Maximum results. Defaults to the configured limit.
-
-            Returns:
-                Matching tool names with descriptions.
-            """
-            found = self._provider.search(query, limit or self._search_limit)
-            if not found:
-                content = f"No tools matched {query!r}."
-            else:
-                lines = "\n".join(f"- {t.digest()}" for t in found)
-                content = (
-                    f"{len(found)} tool(s) matching {query!r}:\n{lines}\n\n"
-                    "Call arcade_select_tools with a task description "
-                    "to make one callable."
-                )
-            return ToolMessage(
-                content=content,
-                name="arcade_search_tools",
-                tool_call_id=runtime.tool_call_id,
-            )
-
-        @tool
-        def arcade_tool_schema(
-            names: list[str],
-            runtime: ToolRuntime[Any, ArcadeState],
-        ) -> Command:
-            """Re-expose already-discovered tools that are no longer callable.
-
-            Only needed when a tool you discovered earlier has dropped off your
-            tool list because newer selections displaced it.
-
-            Args:
-                names: Advertised tool names, as previously reported.
-                runtime: Injected tool runtime.
-
-            Returns:
-                A digest of the re-promoted tools.
-            """
-            catalog = _catalog(runtime.state)
-            found: list[SelectedTool] = []
-            missing: list[str] = []
-            for name in names:
-                entry = catalog.get(name)
-                if entry is None:
-                    missing.append(name)
-                else:
-                    found.append(SelectedTool.from_dict(entry))
-            hint = ""
-            if missing:
-                hint = _missing_hint(missing, list(catalog))
-            return self._promote(found, runtime, note=hint)
-
-        @tool
-        def arcade_use_tool(
-            tool_name: str,
-            inputs: dict[str, Any],
-            runtime: ToolRuntime[Any, ArcadeState],
-        ) -> ToolMessage:
-            """Execute a discovered tool by name. Fallback path.
-
-            Prefer calling discovered tools directly by name. Use this only when
-            the tool is not in your current tool list.
-
-            Args:
-                tool_name: The tool's advertised name.
-                inputs: Inputs matching the tool's schema.
-                runtime: Injected tool runtime.
-
-            Returns:
-                The tool's result, or a corrective error.
-            """
-            catalog = _catalog(runtime.state)
-            resolved = _resolve(tool_name, catalog)
-            if resolved is None:
-                return ToolMessage(
-                    content=_missing_hint([tool_name], list(catalog)),
-                    name="arcade_use_tool",
-                    tool_call_id=runtime.tool_call_id,
-                    status="error",
-                )
-            content, ok = self._execute(resolved, inputs)
-            return ToolMessage(
-                content=content,
-                name="arcade_use_tool",
-                tool_call_id=runtime.tool_call_id,
-                status="success" if ok else "error",
-            )
-
-        return [
-            arcade_select_tools,
-            arcade_search_tools,
-            arcade_tool_schema,
-            arcade_use_tool,
-        ]
-
-    # ------------------------------------------------------------------
-    # Promotion
-    # ------------------------------------------------------------------
-
-    def _promote(
-        self,
-        found: Sequence[SelectedTool],
-        runtime: ToolRuntime[Any, ArcadeState],
-        *,
-        note: str,
-    ) -> Command:
-        """Write schemas to the catalog and mark them for promotion.
-
-        Args:
-            found: Newly discovered tools.
-            runtime: Injected tool runtime, for the tool-call id.
-            note: Guidance for the model. Stands alone when `found` is empty,
-                otherwise trails the digest.
-
-        Returns:
-            A `Command` carrying both the tool result and the state update.
-        """
-        tool_call_id = runtime.tool_call_id
-        if not found:
-            return Command(
-                update={
-                    "messages": [
-                        ToolMessage(
-                            content=note,
-                            name="arcade_select_tools",
-                            tool_call_id=tool_call_id,
-                        )
-                    ]
-                }
-            )
-
-        lines = "\n".join(f"- {t.digest()}" for t in found)
-        trailer = f"\n\n{note}" if note else ""
-        content = (
-            f"{len(found)} tool(s) are now callable directly by name:\n{lines}\n"
-            f"Call them as ordinary tools — do not use arcade_use_tool.{trailer}"
-        )
-        return Command(
-            update={
-                "messages": [
-                    ToolMessage(
-                        content=content,
-                        name="arcade_select_tools",
-                        tool_call_id=tool_call_id,
-                    )
-                ],
-                "arcade_catalog": {t.name: t.to_dict() for t in found},
-                "arcade_promoted": [t.name for t in found],
-            }
-        )
+        """Advertise one tool per role, straight from the profile."""
+        return [_as_tool(self._profile.tool(role)) for role in TOOL_ROLES]
 
     def _promoted_tools(self, state: Mapping[str, Any]) -> list[StructuredTool]:
         """Build tool definitions for the current promotion window."""
         catalog = _catalog(state)
         promoted = state.get("arcade_promoted") or []
-        window = promoted[-self._max_promoted :]
         out: list[StructuredTool] = []
-        for name in window:
+        for name in promoted[-self._max_promoted :]:
             entry = catalog.get(name)
-            if entry is not None:
-                out.append(
-                    _to_structured_tool(
-                        SelectedTool.from_dict(entry), self._execute_raw
-                    )
+            if entry is None:
+                continue
+            selected = SelectedTool.from_dict(entry)
+            description = selected.description or selected.fqn
+            if selected.requires_auth:
+                description += self._profile.render("auth_caveat")
+            out.append(
+                StructuredTool(
+                    name=selected.name,
+                    description=description,
+                    args_schema=selected.input_schema
+                    or {"type": "object", "properties": {}},
+                    func=_unreachable(selected.name),
                 )
+            )
         return out
+
+    # ------------------------------------------------------------------
+    # Model call
+    # ------------------------------------------------------------------
 
     def wrap_model_call(
         self,
@@ -468,14 +316,13 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
             # Append rather than insert: a stable prefix keeps the cacheable
             # portion of the tool list intact as the window grows.
             overrides["tools"] = [*request.tools, *promoted]
-        if self._system_prompt:
-            overrides["system_message"] = _append_system_text(
-                request, self._system_prompt
-            )
+        prompt = self._profile.system_prompt
+        if self._include_system_prompt and prompt:
+            overrides["system_message"] = _append_system_text(request, prompt)
         return request.override(**overrides) if overrides else request
 
     # ------------------------------------------------------------------
-    # Execution of promoted tools
+    # Tool call
     # ------------------------------------------------------------------
 
     def wrap_tool_call(
@@ -483,11 +330,11 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        """Execute promoted Arcade tools, which the `ToolNode` does not know.
+        """Execute meta-tools and promoted tools.
 
         Args:
             request: The tool call to run.
-            handler: Downstream handler for registered tools.
+            handler: Downstream handler for everyone else's tools.
 
         Returns:
             The tool result.
@@ -512,68 +359,293 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
         intercepted = self._intercept(request)
         return intercepted if intercepted is not None else await handler(request)
 
-    def _intercept(self, request: ToolCallRequest) -> ToolMessage | None:
+    def _intercept(self, request: ToolCallRequest) -> ToolMessage | Command | None:
         """Return a result for an Arcade tool call, or `None` to pass through."""
-        # A resolved tool is one the ToolNode owns, including our own
-        # meta-tools. Only unresolved names can be promoted Arcade tools.
+        call = request.tool_call
+        name = call.get("name", "")
+        call_id = call.get("id") or ""
+        args = call.get("args")
+        args = args if isinstance(args, dict) else {}
+
+        # Meta-tools are registered, so this must come before the resolved-tool
+        # check below — otherwise the ToolNode would invoke their placeholder
+        # bodies instead of the handlers here.
+        role = self._profile.role_of(name)
+        if role is not None:
+            return self._handle_meta(role, args, request.state, call_id)
+
+        # A resolved tool belongs to someone else.
         if request.tool is not None:
             return None
 
-        call = request.tool_call
-        name = call.get("name", "")
-        tool_call_id = call.get("id", "")
         catalog = _catalog(request.state)
-
-        resolved = _resolve(name, catalog)
+        resolved = self._resolve(name, catalog)
         if resolved is None:
-            # Not ours either — let the normal unknown-tool path report it.
             if not catalog:
                 return None
-            return ToolMessage(
-                content=_missing_hint([name], list(catalog)),
-                name=name,
-                tool_call_id=tool_call_id,
-                status="error",
-            )
+            return self._not_found(name, catalog, call_id, name)
+        return self._executed(resolved, args, call_id, name)
 
-        raw_args = call.get("args") or {}
-        inputs = raw_args if isinstance(raw_args, dict) else {}
-        content, ok = self._execute(resolved, inputs)
-        return ToolMessage(
-            content=content,
-            name=name,
-            tool_call_id=tool_call_id,
-            status="success" if ok else "error",
+    def _handle_meta(
+        self,
+        role: ToolRole,
+        args: dict[str, Any],
+        state: Mapping[str, Any],
+        call_id: str,
+    ) -> ToolMessage | Command:
+        """Dispatch a meta-tool call by role."""
+        if role == "select":
+            return self._do_select(args, call_id)
+        if role == "search":
+            return self._do_search(args, call_id)
+        if role == "schema":
+            return self._do_schema(args, state, call_id)
+        return self._do_execute(args, state, call_id)
+
+    # ------------------------------------------------------------------
+    # Role handlers
+    # ------------------------------------------------------------------
+
+    def _do_select(self, args: dict[str, Any], call_id: str) -> Command:
+        """Select tools for the given tasks and promote them."""
+        raw_tasks = args.get("tasks") or []
+        tasks = (
+            [str(t) for t in raw_tasks]
+            if isinstance(raw_tasks, list)
+            else [str(raw_tasks)]
+        )
+        limit = _int_or(args.get("limit"), self._select_limit)
+        found = self._provider.select(tasks, limit)
+        return self._promote(
+            found,
+            call_id,
+            empty_note=self._profile.render("no_match", tasks="; ".join(tasks)),
         )
 
-    def _execute(
-        self, selected: SelectedTool, inputs: dict[str, Any]
-    ) -> tuple[str, bool]:
-        """Run one tool and render its outcome for the model.
+    def _do_search(self, args: dict[str, Any], call_id: str) -> ToolMessage:
+        """Search the catalog without promoting anything."""
+        query = str(args.get("query", ""))
+        limit = _int_or(args.get("limit"), self._search_limit)
+        found = self._provider.search(query, limit)
+        name = self._profile.name_of("search")
+        if not found:
+            content = self._profile.render("search_no_match", query=repr(query))
+        else:
+            content = self._profile.render(
+                "search_result",
+                count=len(found),
+                query=repr(query),
+                digest=self._digest(found),
+            )
+        return ToolMessage(content=content, name=name, tool_call_id=call_id)
+
+    def _do_schema(
+        self, args: dict[str, Any], state: Mapping[str, Any], call_id: str
+    ) -> Command:
+        """Re-promote catalog entries that fell out of the window."""
+        raw = args.get("names") or []
+        names = [str(n) for n in raw] if isinstance(raw, list) else [str(raw)]
+        catalog = _catalog(state)
+        found = [SelectedTool.from_dict(catalog[n]) for n in names if n in catalog]
+        missing = [n for n in names if n not in catalog]
+        # A partial hit should still say which names were unknown, so this
+        # note applies in both branches.
+        note = self._missing_note(missing, catalog) if missing else ""
+        return self._promote(found, call_id, empty_note=note, found_note=note)
+
+    def _do_execute(
+        self, args: dict[str, Any], state: Mapping[str, Any], call_id: str
+    ) -> ToolMessage:
+        """Execute a discovered tool named explicitly by the model."""
+        tool_name = str(args.get("tool_name", ""))
+        raw_inputs = args.get("inputs")
+        inputs = raw_inputs if isinstance(raw_inputs, dict) else {}
+        catalog = _catalog(state)
+        name = self._profile.name_of("execute")
+        resolved = self._resolve(tool_name, catalog)
+        if resolved is None:
+            return self._not_found(tool_name, catalog, call_id, name)
+        return self._executed(resolved, inputs, call_id, name)
+
+    # ------------------------------------------------------------------
+    # Shared behavior
+    # ------------------------------------------------------------------
+
+    def _promote(
+        self,
+        found: Sequence[SelectedTool],
+        call_id: str,
+        *,
+        empty_note: str,
+        found_note: str = "",
+    ) -> Command:
+        """Write schemas to the catalog and mark them for promotion.
+
+        The two notes are deliberately separate. `empty_note` explains a miss
+        and must never trail a successful result — telling the model "no tools
+        matched" directly beneath a list of tools it just received is worse
+        than saying nothing.
+
+        Args:
+            found: Newly discovered tools.
+            call_id: Tool-call id to answer.
+            empty_note: Sole message when `found` is empty.
+            found_note: Extra guidance appended only when `found` is non-empty,
+                e.g. naming which requested tools were not in the catalog.
 
         Returns:
-            `(content, ok)` where `ok` is `False` for errors and auth prompts.
+            A `Command` carrying both the tool result and the state update.
         """
+        name = self._profile.name_of("select")
+        if not found:
+            return Command(
+                update={
+                    "messages": [
+                        ToolMessage(content=empty_note, name=name, tool_call_id=call_id)
+                    ]
+                }
+            )
+        content = self._profile.render(
+            "promotion_result",
+            count=len(found),
+            digest=self._digest(found),
+            trailer=f"\n\n{found_note}" if found_note else "",
+        )
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(content=content, name=name, tool_call_id=call_id)
+                ],
+                "arcade_catalog": {t.name: t.to_dict() for t in found},
+                "arcade_promoted": [t.name for t in found],
+            }
+        )
+
+    def _digest(self, tools: Sequence[SelectedTool]) -> str:
+        """Render one line per tool, per the profile's digest templates."""
+        limit = self._profile.defaults.digest_description_limit
+        lines = []
+        for tool in tools:
+            required = tool.input_schema.get("required")
+            params = ""
+            if isinstance(required, list) and required:
+                params = self._profile.render(
+                    "digest_params", required=", ".join(str(r) for r in required)
+                )
+            summary = " ".join(tool.description.split())
+            if len(summary) > limit:
+                summary = summary[: limit - 1].rstrip() + "…"
+            lines.append(
+                self._profile.render(
+                    "digest_line",
+                    name=tool.name,
+                    params=params,
+                    description=summary,
+                    auth_flag=(
+                        self._profile.render("digest_auth_flag")
+                        if tool.requires_auth
+                        else ""
+                    ),
+                )
+            )
+        return "\n".join(lines)
+
+    def _resolve(
+        self, name: str, catalog: dict[str, SelectedToolDict]
+    ) -> SelectedTool | None:
+        """Resolve a model-supplied name, repairing an unambiguous near-miss."""
+        entry = catalog.get(name)
+        if entry is not None:
+            return SelectedTool.from_dict(entry)
+        # Models routinely drop the toolkit prefix or swap the separator. One
+        # unambiguous candidate is a safe repair; several is not.
+        candidates = find_candidates(list(catalog), name, limit=2)
+        if len(candidates) == 1:
+            return SelectedTool.from_dict(catalog[candidates[0]])
+        return None
+
+    def _missing_note(self, missing: Sequence[str], catalog: Mapping[str, Any]) -> str:
+        """Build a corrective message naming close matches from the catalog."""
+        names = ", ".join(repr(m) for m in missing)
+        suggestions: list[str] = []
+        for name in missing:
+            suggestions.extend(
+                find_candidates(
+                    list(catalog),
+                    name,
+                    limit=self._profile.defaults.max_candidate_hints,
+                )
+            )
+        if suggestions:
+            unique = list(dict.fromkeys(suggestions))[
+                : self._profile.defaults.max_candidate_hints
+            ]
+            return self._profile.render(
+                "did_you_mean", names=names, candidates=", ".join(unique)
+            )
+        return self._profile.render("unknown_tool", names=names)
+
+    def _not_found(
+        self,
+        tool_name: str,
+        catalog: dict[str, SelectedToolDict],
+        call_id: str,
+        message_name: str,
+    ) -> ToolMessage:
+        """Answer a call for something not in the catalog."""
+        return ToolMessage(
+            content=self._missing_note([tool_name], catalog),
+            name=message_name,
+            tool_call_id=call_id,
+            status="error",
+        )
+
+    def _executed(
+        self,
+        selected: SelectedTool,
+        inputs: dict[str, Any],
+        call_id: str,
+        message_name: str,
+    ) -> ToolMessage:
+        """Run one tool and render its outcome for the model."""
         result = self._provider.execute(selected.fqn, inputs, user_id=self._user_id)
         if result.auth_required:
-            return (
-                f"Authorization required for {selected.toolkit or selected.name}. "
-                f"Give this URL to the user and wait for them to confirm before "
-                f"retrying:\n{result.auth_url}",
-                False,
+            return ToolMessage(
+                content=self._profile.render(
+                    "auth_required",
+                    toolkit=selected.toolkit or selected.name,
+                    auth_url=result.auth_url,
+                ),
+                name=message_name,
+                tool_call_id=call_id,
+                status="error",
             )
         if not result.success:
-            return f"Error from {selected.name}: {result.error}", False
-        return _render(result.value), True
+            return ToolMessage(
+                content=self._profile.render(
+                    "tool_error", name=selected.name, error=result.error
+                ),
+                name=message_name,
+                tool_call_id=call_id,
+                status="error",
+            )
+        return ToolMessage(
+            content=self._render_value(result.value),
+            name=message_name,
+            tool_call_id=call_id,
+            status="success",
+        )
 
-    def _execute_raw(self, fqn: str, inputs: dict[str, Any]) -> str:
-        """Execute by FQN. Only reached if a promoted tool is invoked directly."""
-        result = self._provider.execute(fqn, inputs, user_id=self._user_id)
-        if result.auth_required:
-            return f"Authorization required. Visit:\n{result.auth_url}"
-        if not result.success:
-            return f"Error: {result.error}"
-        return _render(result.value)
+    def _render_value(self, value: Any) -> str:
+        """Render a tool result as text the model can read."""
+        if value is None:
+            return self._profile.render("empty_output")
+        if isinstance(value, str):
+            return value
+        try:
+            return json.dumps(value, indent=2, default=str)
+        except (TypeError, ValueError):
+            return str(value)
 
 
 # ---------------------------------------------------------------------------
@@ -581,61 +653,29 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
 # ---------------------------------------------------------------------------
 
 
+def _as_tool(meta: MetaTool) -> StructuredTool:
+    """Turn a profile tool definition into an advertisable tool."""
+    return StructuredTool(
+        name=meta.name,
+        description=meta.description,
+        args_schema=meta.input_schema or {"type": "object", "properties": {}},
+        func=_unreachable(meta.name),
+    )
+
+
+def _int_or(value: Any, fallback: int) -> int:
+    """Coerce a model-supplied limit, falling back when it is unusable."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if parsed > 0 else fallback
+
+
 def _catalog(state: Mapping[str, Any]) -> dict[str, SelectedToolDict]:
     """Read the catalog out of agent state, tolerating absence."""
     value = state.get("arcade_catalog")
     return value if isinstance(value, dict) else {}
-
-
-def _resolve(name: str, catalog: dict[str, SelectedToolDict]) -> SelectedTool | None:
-    """Resolve a model-supplied name against the catalog, repairing near-misses."""
-    entry = catalog.get(name)
-    if entry is not None:
-        return SelectedTool.from_dict(entry)
-    # Models routinely drop the toolkit prefix or swap the separator. One
-    # unambiguous candidate is a safe repair; several is not.
-    candidates = find_candidates(list(catalog), name, limit=2)
-    if len(candidates) == 1:
-        return SelectedTool.from_dict(catalog[candidates[0]])
-    return None
-
-
-def _missing_hint(missing: Sequence[str], known: Sequence[str]) -> str:
-    """Build a corrective error naming close matches from the catalog."""
-    names = ", ".join(repr(m) for m in missing)
-    parts = [f"Not in the discovered catalog: {names}."]
-    suggestions: list[str] = []
-    for name in missing:
-        suggestions.extend(
-            find_candidates(list(known), name, limit=_MAX_CANDIDATE_HINTS)
-        )
-    if suggestions:
-        unique = list(dict.fromkeys(suggestions))[:_MAX_CANDIDATE_HINTS]
-        parts.append("Did you mean: " + ", ".join(unique) + "?")
-    else:
-        parts.append("Call arcade_select_tools with a task description to discover it.")
-    return " ".join(parts)
-
-
-def _no_match_hint(tasks: Sequence[str]) -> str:
-    """Build the message returned when selection finds nothing."""
-    joined = "; ".join(tasks)
-    return (
-        f"No tools matched: {joined}. Try one plain-English task describing the "
-        "whole workflow, or arcade_search_tools to browse the domain."
-    )
-
-
-def _render(value: Any) -> str:
-    """Render a tool result as text the model can read."""
-    if value is None:
-        return "Done. The tool returned no output."
-    if isinstance(value, str):
-        return value
-    try:
-        return json.dumps(value, indent=2, default=str)
-    except (TypeError, ValueError):
-        return str(value)
 
 
 def _append_system_text(request: ModelRequest[Any], text: str) -> Any:
@@ -655,4 +695,4 @@ def _append_system_text(request: ModelRequest[Any], text: str) -> Any:
     return existing
 
 
-__all__ = ["ArcadeMiddleware", "ArcadeState"]
+__all__ = ["REQUIRED_TEMPLATES", "ArcadeMiddleware", "ArcadeState"]

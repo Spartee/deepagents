@@ -162,31 +162,6 @@ class TestSelectedTool:
         )
         assert SelectedTool.from_dict(original.to_dict()) == original
 
-    def test_digest_names_required_params(self) -> None:
-        tool = SelectedTool(
-            fqn="Slack.SendMessage@2.3.0",
-            name="Slack_SendMessage",
-            description="Post a message   to a channel.",
-            input_schema={
-                "type": "object",
-                "properties": {},
-                "required": ["channel", "text"],
-            },
-        )
-        digest = tool.digest()
-        assert digest.startswith("Slack_SendMessage(channel, text) — ")
-        # Whitespace in descriptions is collapsed so digests stay one line.
-        assert "message to a channel" in digest
-
-    def test_digest_truncates_long_descriptions(self) -> None:
-        tool = SelectedTool(fqn="A.B", name="A_B", description="x" * 500)
-        assert len(tool.digest()) < 200
-        assert tool.digest().endswith("…")
-
-    def test_digest_flags_authorization(self) -> None:
-        tool = SelectedTool(fqn="A.B", name="A_B", description="d", requires_auth=True)
-        assert "needs authorization" in tool.digest()
-
 
 class TestNames:
     def test_strip_version(self) -> None:

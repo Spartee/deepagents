@@ -67,22 +67,66 @@ Promotion removes the envelope, and with it a set of recurring model errors:
 `arcade_use_tool` still exists, as a fallback for tools that have aged out of
 the promotion window or that the model names from memory.
 
+## No prompts or tool definitions in the code
+
+Every model-facing string — the system prompt, all four meta-tool names,
+descriptions and argument schemas, and each runtime message — lives in
+[`resources/profile.yaml`](deepagents_arcade/resources/profile.yaml), not in
+Python. The middleware binds to **roles** (`select`, `search`, `schema`,
+`execute`), so a profile may rename or reword anything without a code change.
+
+Override by layering. Overlays deep-merge, so a fragment that sets one key
+inherits everything else:
+
+```python
+from deepagents_arcade import load_profile
+
+profile = load_profile({
+    "tools": {"select": {"name": "find_capability"}},
+    "defaults": {"max_promoted": 4},
+})
+ArcadeMiddleware(provider=EngineProvider(), profile=profile)
+```
+
+Layers resolve lowest priority first:
+
+1. `resources/profile.yaml`, bundled with the package
+2. `~/.config/arcade/deepagents-profile.yaml`
+3. the file named by `$ARCADE_DISCOVERY_PROFILE`
+4. mappings or paths passed to `load_profile()`
+
+So a deployment can reword the prompt with an env var and no redeploy. A
+server-fetched profile slots in as another layer between 3 and 4 once the Engine
+serves one.
+
+See it happen — the same agent code run twice, once with an overlay that renames
+every tool:
+
+```bash
+uv run python examples/profile_override.py
+```
+
+A profile declares the execution model it was written for. Loading one marked
+`mode: envelope` raises rather than silently instructing the model to thread
+`query_id` through a tool that no longer takes it.
+
 ## Configuration
 
 ```python
 ArcadeMiddleware(
     provider=EngineProvider(),
-    max_promoted=16,  # promotion budget; oldest fall out of the tool list
-    select_limit=5,  # top_k per task
-    search_limit=10,
+    profile=None,  # defaults to load_profile()
+    max_promoted=None,  # promotion budget; defaults to the profile's value
+    select_limit=None,  # top_k per task
+    search_limit=None,
     user_id=None,  # Arcade identity to execute as
-    system_prompt=None,  # skip the built-in discovery guidance
+    include_system_prompt=True,
 )
 ```
 
-`max_promoted` bounds how much schema the model carries per call. Tools past the
-window stay in `arcade_catalog` and come back via `arcade_tool_schema(names=[…])`
-or another selection.
+Constructor arguments win over the profile. `max_promoted` bounds how much
+schema the model carries per call; tools past the window stay in
+`arcade_catalog` and come back via the schema tool or another selection.
 
 ### Providers
 
