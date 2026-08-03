@@ -28,6 +28,30 @@ from deepagents_arcade._schema import SelectedTool, parse_tools
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+_AUTH_REQUIRED_MARKERS = (
+    "tool_authorization_required",
+    "authorization required",
+    "permissiondeniederror",
+)
+"""Substrings that mean "this user has not granted this toolkit yet".
+
+The Engine signals this as a bare `403 tool_authorization_required` carrying no
+sign-in URL, so recognizing it is only half the job — see `_authorize`.
+"""
+
+_NO_USER_ID_ERROR = (
+    "No Arcade user identity is configured, so this tool cannot run. Arcade "
+    "authorizes tools per user. Set ARCADE_USER_ID, or pass "
+    "EngineProvider(user_id=...). This is a setup problem, not something the "
+    "user can fix by supplying an address in conversation — do not retry."
+)
+"""Returned when execute is attempted with no identity.
+
+Phrased at the model because that is who reads it. Without the last sentence a
+model will try to repair it conversationally, asking for an email and then
+passing it as a tool argument, which fails the same way.
+"""
+
 DEFAULT_SELECT_LIMIT = 5
 DEFAULT_SEARCH_LIMIT = 10
 
@@ -224,13 +248,21 @@ class EngineProvider:
         """
         del query_id
         effective_user = user_id or self._user_id
+        if not effective_user:
+            # Arcade tools are authorized per user, so execute without an
+            # identity always fails with `user_required`. Saying so beats
+            # sending a doomed request and handing the model a raw 400 — it
+            # will otherwise start guessing at calendar ids and re-selecting.
+            return ToolExecution(success=False, error=_NO_USER_ID_ERROR)
         kwargs: dict[str, Any] = {"tool_name": fqn, "input": inputs}
-        if effective_user:
-            kwargs["user_id"] = effective_user
+        kwargs["user_id"] = effective_user
         try:
             response = self._client.tools.execute(**kwargs)
         except Exception as exc:  # noqa: BLE001 - surface transport errors to the model
-            auth_url = _auth_url_from_exception(exc)
+            detail = f"{type(exc).__name__}: {exc}"
+            auth_url = _auth_url_from_exception(exc) or (
+                self._authorize(fqn, effective_user) if _needs_auth(detail) else ""
+            )
             if auth_url:
                 return ToolExecution(
                     success=False,
@@ -238,8 +270,63 @@ class EngineProvider:
                     auth_url=auth_url,
                     error="Authorization required.",
                 )
-            return ToolExecution(success=False, error=f"{type(exc).__name__}: {exc}")
-        return _execution_from_response(response)
+            return ToolExecution(success=False, error=_explain(detail))
+
+        outcome = _execution_from_response(response)
+        # The response shape can also report the need for a grant without a URL.
+        if not outcome.success and not outcome.auth_url and _needs_auth(outcome.error):
+            url = self._authorize(fqn, effective_user)
+            if url:
+                return ToolExecution(
+                    success=False,
+                    auth_required=True,
+                    auth_url=url,
+                    error="Authorization required.",
+                )
+        return outcome
+
+    def _authorize(self, fqn: str, user_id: str) -> str:
+        """Ask the Engine for a sign-in URL for `fqn`.
+
+        `execute` reports a missing grant as a bare `403
+        tool_authorization_required` with no URL attached, which leaves a model
+        with nothing actionable to hand the user. `tools.authorize` is the call
+        that produces the URL, so it runs here rather than being left to the
+        caller.
+
+        Args:
+            fqn: Fully-qualified tool name.
+            user_id: Identity the grant belongs to.
+
+        Returns:
+            The sign-in URL, or `""` when the Engine offers none.
+        """
+        try:
+            response = self._client.tools.authorize(tool_name=fqn, user_id=user_id)
+        except Exception:  # noqa: BLE001 - fall back to the plain error
+            return ""
+        status = _get(response, "status")
+        if status == "completed":
+            return ""
+        url = _get(response, "url") or _get(response, "authorization_url")
+        return url if isinstance(url, str) else ""
+
+
+def _needs_auth(message: str) -> bool:
+    """Detect an Engine error that means the user has not granted the toolkit."""
+    lowered = message.lower()
+    return any(marker in lowered for marker in _AUTH_REQUIRED_MARKERS)
+
+
+def _explain(message: str) -> str:
+    """Replace an opaque Engine error with actionable guidance where we can.
+
+    `user_required` is the one worth intercepting: it reads like something the
+    user could answer, so a model will try to answer it.
+    """
+    if "user_required" in message or "a user ID must be provided" in message:
+        return _NO_USER_ID_ERROR
+    return message
 
 
 def _get(source: Any, key: str) -> Any:
@@ -279,7 +366,7 @@ def _execution_from_response(response: Any) -> ToolExecution:
 
     if error is not None:
         message = _get(error, "message") or str(error)
-        return ToolExecution(success=False, error=str(message))
+        return ToolExecution(success=False, error=_explain(str(message)))
 
     if _get(response, "success") is False:
         return ToolExecution(success=False, error="Tool execution failed.")

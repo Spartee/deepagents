@@ -334,6 +334,7 @@ pass in both packages.
 | `libs/code` OAuth provider | **Done.** `mcp_providers/arcade.py`, registered ahead of `GenericProvider`. |
 | Auth as a LangGraph `interrupt` | **Done.** Opt-in `auth_mode="interrupt"`; requires a checkpointer. |
 | Live Engine integration run | **Done — found and fixed a shipped defect.** See below. |
+| Hand-driven session against staging | **Done — found three defects.** See below. |
 | A/B against the envelope model | **Not started.** Model access is no longer the blocker; it needs an envelope-mode harness to compare against, which this package deliberately refuses to load. |
 | Skills `allowed-tools` pre-seeding | **Not started.** |
 | Engine-served profile endpoint | **Not started.** Gated on the A/B above. |
@@ -389,6 +390,38 @@ but functionally necessary. It is reading the schema, not the prose.
 One prompt-adherence note worth following up: the model chained
 `arcade_search_tools` into `arcade_select_tools`, which the profile explicitly
 tells it not to do reflexively.
+
+### Found by a real session: three gaps live tests missed
+
+Driving the personal-assistant example by hand exposed three defects that both
+the unit suite and the integration suite were blind to, because all three are
+about what the *model* does with a bad reply rather than whether a call succeeds.
+
+**No identity, so every execute 400s.** `ARCADE_USER_ID` was unset, so `execute`
+omitted `user_id` and the Engine answered `user_required: a user ID must be
+provided`. That reads like a question the user can answer, so the model asked for
+an email address, passed it as a tool argument, failed identically, called
+`WhoAmI`, failed again, and re-selected — four turns chasing a setup problem.
+`execute` now refuses without an identity and says so in terms aimed at the
+model, including "do not retry", because without that a model tries to repair
+configuration conversationally.
+
+**A 403 with no URL, so the interrupt never fired.** The Engine reports a missing
+grant as `403 tool_authorization_required` carrying no sign-in link.
+`auth_mode="interrupt"` only recognized an `authorization_url` in the response, so
+this fell through to a generic error and the model correctly complained that it
+had no link to offer. `tools.authorize` is the call that produces the URL — it was
+imported and never used. `EngineProvider` now calls it when a failure looks like a
+missing grant, so the interrupt fires with a real provider consent URL.
+
+**The assistant did not know the date.** Asked about "the rest of my day", it
+asked what today was; told "August 3", it used **2025**. A silently wrong window
+looks like an empty calendar, not an error. The example now puts the current local
+time and timezone in the system prompt and forbids asking.
+
+The pattern worth noting: the integration tests assert that discovery *works*.
+None of them asserted anything about how an *error* reads to a model, which is
+where all three of these lived.
 
 ### Note on environments
 

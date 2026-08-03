@@ -15,16 +15,31 @@ from tests.unit_tests.test_schema import SELECT_PAYLOAD
 
 
 class _StubTools:
-    def __init__(self, response: Any = None, raises: Exception | None = None) -> None:
+    def __init__(
+        self,
+        response: Any = None,
+        raises: Exception | None = None,
+        authorization: Any = None,
+        authorize_raises: Exception | None = None,
+    ) -> None:
         self.response = response
         self.raises = raises
         self.calls: list[dict[str, Any]] = []
+        self.authorization = authorization
+        self.authorize_raises = authorize_raises
+        self.authorize_calls: list[dict[str, Any]] = []
 
     def execute(self, **kwargs: Any) -> Any:
         self.calls.append(kwargs)
         if self.raises is not None:
             raise self.raises
         return self.response
+
+    def authorize(self, **kwargs: Any) -> Any:
+        self.authorize_calls.append(kwargs)
+        if self.authorize_raises is not None:
+            raise self.authorize_raises
+        return self.authorization
 
 
 class _StubClient:
@@ -126,7 +141,7 @@ class TestEngineProviderExecution:
                 authorization=_Authorization("pending", "https://arcade.dev/auth/x"),
             )
         )
-        provider = EngineProvider(client=_StubClient(tools=tools))
+        provider = EngineProvider(client=_StubClient(tools=tools), user_id="sam")
 
         result = provider.execute("Slack.SendMessage@2.3.0", {})
 
@@ -141,7 +156,7 @@ class TestEngineProviderExecution:
                 authorization=_Authorization("completed", "https://arcade.dev/auth/x"),
             )
         )
-        provider = EngineProvider(client=_StubClient(tools=tools))
+        provider = EngineProvider(client=_StubClient(tools=tools), user_id="sam")
 
         result = provider.execute("Slack.SendMessage@2.3.0", {})
 
@@ -152,7 +167,7 @@ class TestEngineProviderExecution:
         tools = _StubTools(
             response=_Response(output=_Output(error={"message": "bad channel"}))
         )
-        provider = EngineProvider(client=_StubClient(tools=tools))
+        provider = EngineProvider(client=_StubClient(tools=tools), user_id="sam")
 
         result = provider.execute("Slack.SendMessage@2.3.0", {})
 
@@ -161,7 +176,7 @@ class TestEngineProviderExecution:
 
     def test_transport_exception_becomes_an_error_not_a_crash(self) -> None:
         tools = _StubTools(raises=RuntimeError("connection reset"))
-        provider = EngineProvider(client=_StubClient(tools=tools))
+        provider = EngineProvider(client=_StubClient(tools=tools), user_id="sam")
 
         result = provider.execute("Slack.SendMessage@2.3.0", {})
 
@@ -171,7 +186,9 @@ class TestEngineProviderExecution:
     def test_auth_url_is_recovered_from_an_exception_body(self) -> None:
         exc = RuntimeError("forbidden")
         exc.body = {"authorization_url": "https://arcade.dev/auth/y"}  # ty: ignore[unresolved-attribute]
-        provider = EngineProvider(client=_StubClient(tools=_StubTools(raises=exc)))
+        provider = EngineProvider(
+            client=_StubClient(tools=_StubTools(raises=exc)), user_id="sam"
+        )
 
         result = provider.execute("Slack.SendMessage@2.3.0", {})
 
@@ -246,3 +263,190 @@ class TestProtocolConformance:
         tool = SelectedTool(fqn="A.B", name="A_B", description="d")
         with pytest.raises((AttributeError, TypeError)):
             tool.name = "other"  # ty: ignore[invalid-assignment]
+
+
+class TestMissingUserIdentity:
+    """Execute without an identity must explain itself, not 400.
+
+    Regression from a real session: with no ARCADE_USER_ID the Engine returned
+    `{"name": "user_required", "message": "a user ID must be provided"}`, which
+    reads like a question the user could answer. The model asked for an email
+    address, passed it as a tool argument, failed again, called WhoAmI, failed
+    again, and re-selected — four wasted turns chasing a setup problem.
+    """
+
+    def test_execute_without_identity_does_not_call_the_engine(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("ARCADE_USER_ID", raising=False)
+        tools = _StubTools(response=_Response(output=_Output(value="unreachable")))
+        provider = EngineProvider(client=_StubClient(tools=tools))
+
+        result = provider.execute("GoogleCalendar.ListEvents", {})
+
+        assert result.success is False
+        assert tools.calls == [], "sent a request that cannot succeed"
+        assert "ARCADE_USER_ID" in result.error
+
+    def test_the_error_tells_the_model_not_to_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("ARCADE_USER_ID", raising=False)
+        provider = EngineProvider(client=_StubClient())
+
+        error = provider.execute("A.B", {}).error
+
+        # Without this the model tries to repair a setup problem in conversation.
+        assert "do not retry" in error.lower()
+        assert "not something the user can fix" in error.lower()
+
+    def test_identity_from_the_environment_is_used(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("ARCADE_USER_ID", "sam@example.com")
+        tools = _StubTools(response=_Response(output=_Output(value=1)))
+        provider = EngineProvider(client=_StubClient(tools=tools))
+
+        provider.execute("A.B", {})
+
+        assert tools.calls[0]["user_id"] == "sam@example.com"
+
+    def test_engine_user_required_error_is_translated(self) -> None:
+        """Even with an identity set, a user_required reply gets the guidance."""
+        tools = _StubTools(
+            response=_Response(
+                output=_Output(
+                    error={
+                        "name": "user_required",
+                        "message": "a user ID must be provided",
+                    }
+                )
+            )
+        )
+        provider = EngineProvider(client=_StubClient(tools=tools), user_id="sam")
+
+        result = provider.execute("A.B", {})
+
+        assert result.success is False
+        assert "ARCADE_USER_ID" in result.error
+
+    def test_a_transport_user_required_is_also_translated(self) -> None:
+        exc = RuntimeError("Error code: 400 - {'name': 'user_required'}")
+        provider = EngineProvider(
+            client=_StubClient(tools=_StubTools(raises=exc)), user_id="sam"
+        )
+
+        assert "ARCADE_USER_ID" in provider.execute("A.B", {}).error
+
+    def test_unrelated_errors_pass_through_unchanged(self) -> None:
+        tools = _StubTools(
+            response=_Response(output=_Output(error={"message": "bad channel"}))
+        )
+        provider = EngineProvider(client=_StubClient(tools=tools), user_id="sam")
+
+        assert provider.execute("A.B", {}).error == "bad channel"
+
+    def test_discovery_still_works_without_an_identity(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only execute needs a user; selection is identity-optional."""
+        monkeypatch.delenv("ARCADE_USER_ID", raising=False)
+        client = _StubClient(post_response=SELECT_PAYLOAD)
+
+        tools = EngineProvider(client=client).select(["post a status update"])
+
+        assert [t.name for t in tools] == ["Slack_SendMessage"]
+        assert "user_id" not in client.posts[0][1]
+
+
+class TestAuthorizationWithoutAUrl:
+    """A 403 from execute carries no sign-in URL; the provider has to fetch one.
+
+    Regression from a real session. The Engine reports a missing grant as
+    `403 {'name': 'tool_authorization_required'}` with nothing actionable
+    attached, so the interrupt never fired and the model reported a dead end:
+    "I didn't get a sign-in link back." `tools.authorize` is the call that
+    produces the URL.
+    """
+
+    FORBIDDEN = RuntimeError(
+        "PermissionDeniedError: Error code: 403 - "
+        "{'name': 'tool_authorization_required', 'message': 'authorization required'}"
+    )
+
+    def test_a_403_triggers_an_authorize_call(self) -> None:
+        tools = _StubTools(
+            raises=self.FORBIDDEN,
+            authorization=_Authorization(
+                "pending", "https://accounts.google.com/o/oauth2/auth?x=1"
+            ),
+        )
+        provider = EngineProvider(client=_StubClient(tools=tools), user_id="sam")
+
+        result = provider.execute("GoogleCalendar.ListEvents", {})
+
+        assert result.auth_required is True
+        assert result.auth_url.startswith("https://accounts.google.com/")
+        assert tools.authorize_calls[0] == {
+            "tool_name": "GoogleCalendar.ListEvents",
+            "user_id": "sam",
+        }
+
+    def test_a_403_in_the_response_body_also_authorizes(self) -> None:
+        tools = _StubTools(
+            response=_Response(
+                output=_Output(error={"message": "tool_authorization_required"})
+            ),
+            authorization=_Authorization("pending", "https://arcade.dev/auth/x"),
+        )
+        provider = EngineProvider(client=_StubClient(tools=tools), user_id="sam")
+
+        result = provider.execute("A.B", {})
+
+        assert result.auth_required is True
+        assert result.auth_url == "https://arcade.dev/auth/x"
+
+    def test_already_completed_authorization_is_not_a_prompt(self) -> None:
+        """A completed grant means the 403 was about something else."""
+        tools = _StubTools(
+            raises=self.FORBIDDEN,
+            authorization=_Authorization("completed", "https://arcade.dev/auth/x"),
+        )
+        provider = EngineProvider(client=_StubClient(tools=tools), user_id="sam")
+
+        result = provider.execute("A.B", {})
+
+        assert result.auth_required is False
+        assert "403" in result.error
+
+    def test_a_failing_authorize_falls_back_to_the_plain_error(self) -> None:
+        tools = _StubTools(
+            raises=self.FORBIDDEN, authorize_raises=RuntimeError("authorize is down")
+        )
+        provider = EngineProvider(client=_StubClient(tools=tools), user_id="sam")
+
+        result = provider.execute("A.B", {})
+
+        assert result.auth_required is False
+        assert "403" in result.error
+
+    def test_an_inline_auth_url_skips_the_extra_call(self) -> None:
+        """When execute already carries a URL, don't spend a round trip."""
+        exc = RuntimeError("forbidden")
+        exc.body = {"authorization_url": "https://arcade.dev/auth/inline"}  # ty: ignore[unresolved-attribute]
+        tools = _StubTools(raises=exc)
+        provider = EngineProvider(client=_StubClient(tools=tools), user_id="sam")
+
+        result = provider.execute("A.B", {})
+
+        assert result.auth_url == "https://arcade.dev/auth/inline"
+        assert tools.authorize_calls == []
+
+    def test_unrelated_failures_do_not_trigger_authorize(self) -> None:
+        tools = _StubTools(raises=RuntimeError("connection reset"))
+        provider = EngineProvider(client=_StubClient(tools=tools), user_id="sam")
+
+        result = provider.execute("A.B", {})
+
+        assert result.auth_required is False
+        assert tools.authorize_calls == []

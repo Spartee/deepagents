@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,13 @@ THREAD_ID = "personal-assistant"
 
 SYSTEM_PROMPT = """\
 You are Sam's personal assistant. You are concise and you never invent facts.
+
+Right now it is {now}.
+
+Never ask what today's date is — it is on the line above. Compute date windows
+from it. If a request says "today" or "the rest of today", resolve it yourself
+and say which window you used, so a wrong assumption is visible rather than
+silent.
 
 You have no access to any of Sam's accounts until you discover the tools for it.
 That is normal — describe the task and select. Do not apologize for it and do not
@@ -77,6 +85,19 @@ def _load_env() -> None:
             os.environ[key] = value
 
 
+def _now_line() -> str:
+    """Render the current local time with its timezone named.
+
+    An assistant that has to ask the date will get the year wrong when told
+    only "August 3", and a wrong window looks like an empty calendar rather
+    than an error.
+    """
+    now = datetime.now().astimezone()
+    tz = now.tzname() or now.strftime("%z")
+    stamp = now.strftime("%A %d %B %Y, %H:%M")
+    return f"{stamp} {tz} (ISO: {now.isoformat(timespec='minutes')})"
+
+
 def _require(*names: str) -> list[str]:
     """Return whichever of `names` are missing from the environment."""
     return [n for n in names if not os.environ.get(n)]
@@ -93,7 +114,7 @@ def build_agent() -> Any:
 
     return create_deep_agent(
         model=MODEL,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=SYSTEM_PROMPT.format(now=_now_line()),
         middleware=[
             ArcadeMiddleware(
                 provider=EngineProvider(),
@@ -188,9 +209,14 @@ def _run_turn(agent: Any, payload: Any, config: dict[str, Any], seen: int) -> in
 def main() -> int:
     """Run one prompt from argv, or an interactive session."""
     _load_env()
-    missing = _require("ARCADE_API_KEY", "ANTHROPIC_API_KEY")
+    missing = _require("ARCADE_API_KEY", "ANTHROPIC_API_KEY", "ARCADE_USER_ID")
     if missing:
         print(f"Missing: {', '.join(missing)}. See .env.example.")
+        if "ARCADE_USER_ID" in missing:
+            print(
+                "  ARCADE_USER_ID is the account tools run as. Discovery works "
+                "without it, but every execute fails with `user_required`."
+            )
         return 1
     if not os.environ.get("ARCADE_BASE_URL"):
         print(
