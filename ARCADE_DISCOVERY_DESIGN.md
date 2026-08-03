@@ -231,10 +231,69 @@ pass in both packages.
 | `HubProvider` | **Done.** Adapts the hub's three MCP meta-tools; takes a `ToolCaller` rather than owning the session. |
 | `libs/code` OAuth provider | **Done.** `mcp_providers/arcade.py`, registered ahead of `GenericProvider`. |
 | Auth as a LangGraph `interrupt` | **Done.** Opt-in `auth_mode="interrupt"`; requires a checkpointer. |
-| Live Engine integration run | **Not done — blocked.** No Engine API key or local Engine available. |
-| A/B against the envelope model | **Not done — blocked.** Needs model access. |
+| Live Engine integration run | **Done — found and fixed a shipped defect.** See below. |
+| A/B against the envelope model | **Not started.** Model access is no longer the blocker; it needs an envelope-mode harness to compare against, which this package deliberately refuses to load. |
 | Skills `allowed-tools` pre-seeding | **Not started.** |
 | Engine-served profile endpoint | **Not started.** Gated on the A/B above. |
+
+### Found by the live run: the Engine does not return JSON Schema
+
+Running the integration tests against the staging Engine (`api.bosslevel.dev`)
+exposed a defect that had already shipped, and that the unit tests could not
+have caught: **every Engine-selected tool was advertised to the model with zero
+parameters.**
+
+`/v1/tools/select` returns `input_schema` as a *list* of Arcade parameter
+descriptors, not as JSON Schema:
+
+```json
+"input_schema": [
+  {"name": "target_channel_id_or_name", "required": true,
+   "inferrable": true, "value_schema": {"val_type": "string"}},
+  {"name": "attachments", "required": false,
+   "value_schema": {"val_type": "array", "inner_val_type": "json",
+                    "inner_properties": {...}, "inner_required_keys": ["source"]}}
+]
+```
+
+`_extract_schema` accepted only a mapping, so a list fell through to the empty
+default. Promotion then advertised `SlackApi_SendSlackMessage` with
+`{"type": "object", "properties": {}}` — structurally valid, completely useless.
+The whole design failing silently.
+
+Two reasons it survived to a commit. The stub-client tests used the *hub's* MCP
+shape, which really is JSON Schema, so the Engine path was never exercised with
+a realistic payload. And the integration test asserted
+`input_schema["type"] == "object"`, which an empty schema satisfies.
+
+Fixed by `parameters_to_json_schema` in `_schema.py`. The type vocabulary was
+taken from the live catalog rather than guessed — 419 parameters across 80 tools
+use only `string`, `integer`, `number`, `boolean`, and `array`, with
+`inner_val_type` of `string` or `json`, plus `enum`, `inner_properties`, and
+`inner_required_keys`. `inferrable` is dropped deliberately: it tells the Engine
+it may fill a value itself, and surfacing it would invite the model to omit
+required arguments.
+
+The integration test now asserts on content — at least one selected tool must
+carry parameters, every property must have a type, every `required` name must
+exist in `properties`, and a real selection must survive conversion into a
+bindable tool definition.
+
+Verified end-to-end afterwards with `claude-sonnet-5` against staging: the model
+selected, then read the promoted schemas and reported the required parameters
+correctly, including noticing that Slack's message body is optional per schema
+but functionally necessary. It is reading the schema, not the prose.
+
+One prompt-adherence note worth following up: the model chained
+`arcade_search_tools` into `arcade_select_tools`, which the profile explicitly
+tells it not to do reflexively.
+
+### Note on environments
+
+Engine tool select/search are **staging-only** — `api.bosslevel.dev`, not
+`api.arcade.dev` (`mono/docs/docs/notes/gateway-discovery-reliability.md`). A
+production key against the default base URL will not find these endpoints.
+Credentials live in a gitignored `libs/partners/arcade/.env`; see `.env.example`.
 
 ### Measured: prompt-prefix stability
 

@@ -1,0 +1,6 @@
+# Local credentials. Also covered by the repo-root .gitignore, but repeated
+# here so the rule travels with the package if it is ever extracted or
+# upstreamed into a tree whose root ignore file does not carry it.
+.env
+.env.*
+!.env.example

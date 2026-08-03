@@ -39,6 +39,64 @@ class TestEngineDiscovery:
             assert isinstance(tool.input_schema, dict)
             assert tool.input_schema.get("type") == "object"
 
+    def test_selected_schemas_actually_carry_parameters(
+        self, provider: EngineProvider
+    ) -> None:
+        """The regression that shipped: schemas arrived structurally valid but empty.
+
+        The Engine returns `input_schema` as a list of Arcade parameter
+        descriptors, so it fell through to the empty default. An assertion on
+        `type == "object"` passes for `{"type": "object", "properties": {}}`,
+        which is why the original test missed it. Promotion advertising a
+        parameterless tool is the whole design failing quietly, so assert on
+        content.
+        """
+        tools = provider.select(["send a message to a slack channel"], limit=5)
+
+        assert tools
+        with_params = [t for t in tools if t.input_schema.get("properties")]
+        assert with_params, (
+            "no selected tool carried any parameters — input_schema translation "
+            "is broken or the Engine changed shape"
+        )
+
+        # At least one messaging tool should name a required argument, and every
+        # required name must exist in properties.
+        for tool in with_params:
+            properties = tool.input_schema["properties"]
+            assert isinstance(properties, dict)
+            for name, prop in properties.items():
+                assert isinstance(name, str)
+                assert name
+                assert isinstance(prop, dict)
+                assert prop.get("type"), f"{tool.name}.{name} has no JSON Schema type"
+            for required in tool.input_schema.get("required") or []:
+                assert required in properties, (
+                    f"{tool.name} marks {required!r} required but does not define it"
+                )
+
+    def test_promoted_tool_definition_is_usable_by_a_model(
+        self, provider: EngineProvider
+    ) -> None:
+        """A real selection must survive being turned into a bindable tool."""
+        from langchain_core.tools import StructuredTool
+        from langchain_core.utils.function_calling import convert_to_openai_tool
+
+        tools = provider.select(["send a message to a slack channel"], limit=3)
+        promoted = next((t for t in tools if t.input_schema.get("properties")), None)
+        assert promoted is not None
+
+        definition = convert_to_openai_tool(
+            StructuredTool(
+                name=promoted.name,
+                description=promoted.description or promoted.fqn,
+                args_schema=promoted.input_schema,
+                func=lambda **_: "ok",
+            )
+        )
+        parameters = definition["function"]["parameters"]
+        assert parameters["properties"], "promoted definition lost its parameters"
+
     def test_search_returns_tools(self, provider: EngineProvider) -> None:
         tools = provider.search("calendar", limit=5)
 

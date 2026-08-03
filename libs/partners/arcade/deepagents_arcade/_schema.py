@@ -113,12 +113,152 @@ def _first_str(source: dict[str, Any], *keys: str) -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# Arcade parameter lists -> JSON Schema
+# ---------------------------------------------------------------------------
+
+_VAL_TYPE_TO_JSON: dict[str, str] = {
+    "string": "string",
+    "integer": "integer",
+    "number": "number",
+    "float": "number",
+    "boolean": "boolean",
+    "json": "object",
+    "object": "object",
+    "array": "array",
+}
+"""Arcade `val_type` to JSON Schema `type`.
+
+The vocabulary was taken from a live staging Engine: 419 parameters across 80
+tools used only `string`, `integer`, `number`, `boolean`, and `array`, with
+`inner_val_type` of `string` or `json`. Unknown types fall back to `string`,
+which is the least surprising thing to show a model.
+"""
+
+_DEFAULT_JSON_TYPE = "string"
+
+
+def _value_schema_to_json(value_schema: dict[str, Any]) -> dict[str, Any]:
+    """Convert one Arcade `value_schema` into a JSON Schema fragment.
+
+    Args:
+        value_schema: An Arcade `value_schema` mapping.
+
+    Returns:
+        The equivalent JSON Schema fragment.
+    """
+    val_type = str(value_schema.get("val_type") or _DEFAULT_JSON_TYPE)
+    json_type = _VAL_TYPE_TO_JSON.get(val_type, _DEFAULT_JSON_TYPE)
+    out: dict[str, Any] = {"type": json_type}
+
+    description = value_schema.get("description")
+    if isinstance(description, str) and description:
+        out["description"] = " ".join(description.split())
+
+    if json_type == "array":
+        out["items"] = _inner_schema(value_schema)
+    elif json_type == "object":
+        nested = _object_from_inner(value_schema)
+        if nested is not None:
+            out.update(nested)
+
+    enum = value_schema.get("enum")
+    if isinstance(enum, list) and enum:
+        out["enum"] = list(enum)
+    return out
+
+
+def _object_from_inner(value_schema: dict[str, Any]) -> dict[str, Any] | None:
+    """Build an object schema from `inner_properties` / `inner_required_keys`."""
+    props = value_schema.get("inner_properties")
+    if not isinstance(props, dict) or not props:
+        return None
+    properties = {
+        str(key): (
+            _value_schema_to_json(child)
+            if isinstance(child, dict)
+            else {"type": _DEFAULT_JSON_TYPE}
+        )
+        for key, child in props.items()
+    }
+    out: dict[str, Any] = {"properties": properties}
+    required = value_schema.get("inner_required_keys")
+    if isinstance(required, list) and required:
+        out["required"] = [str(r) for r in required]
+    return out
+
+
+def _inner_schema(value_schema: dict[str, Any]) -> dict[str, Any]:
+    """Build the `items` schema for an Arcade array parameter."""
+    inner = str(value_schema.get("inner_val_type") or _DEFAULT_JSON_TYPE)
+    item_type = _VAL_TYPE_TO_JSON.get(inner, _DEFAULT_JSON_TYPE)
+    items: dict[str, Any] = {"type": item_type}
+    if item_type == "object":
+        nested = _object_from_inner(value_schema)
+        if nested is not None:
+            items.update(nested)
+    return items
+
+
+def parameters_to_json_schema(parameters: list[Any]) -> dict[str, Any]:
+    """Convert an Arcade parameter list into a JSON Schema object.
+
+    The Engine's `/v1/tools/select` returns `input_schema` as a *list* of
+    parameter descriptors — `{name, description, required, inferrable,
+    value_schema}` — not as JSON Schema. Promotion advertises this to the model
+    as a tool's real argument schema, so it has to be translated rather than
+    passed through.
+
+    `inferrable` is dropped: it tells the Engine it may fill a value itself,
+    which is not something the model needs to reason about, and encoding it
+    would only invite the model to omit required arguments.
+
+    Args:
+        parameters: The `input_schema` list from a selection result.
+
+    Returns:
+        A JSON Schema object. Unusable entries are skipped rather than fatal.
+    """
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    for param in parameters:
+        if not isinstance(param, dict):
+            continue
+        name = param.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        raw_value_schema = param.get("value_schema")
+        fragment = _value_schema_to_json(
+            raw_value_schema if isinstance(raw_value_schema, dict) else {}
+        )
+        description = param.get("description")
+        if isinstance(description, str) and description:
+            fragment["description"] = " ".join(description.split())
+        properties[name] = fragment
+        if param.get("required"):
+            required.append(name)
+
+    out: dict[str, Any] = {"type": "object", "properties": properties}
+    if required:
+        out["required"] = required
+    return out
+
+
 def _extract_schema(source: dict[str, Any]) -> dict[str, Any]:
-    """Pull an input schema out of any of the field names Arcade uses."""
+    """Pull an input schema out of any of the field names Arcade uses.
+
+    Two wire formats reach here. The hub's MCP `SelectTools` returns real JSON
+    Schema as a mapping. The Engine's REST `/v1/tools/select` returns a *list*
+    of Arcade parameter descriptors, which needs translating — before this
+    branch existed every Engine-selected tool was advertised with no parameters
+    at all.
+    """
     for key in ("input_schema", "inputSchema", "parameters", "input"):
         value = source.get(key)
         if isinstance(value, dict) and value:
             return value
+        if isinstance(value, list) and value:
+            return parameters_to_json_schema(value)
     return dict(_EMPTY_SCHEMA)
 
 
