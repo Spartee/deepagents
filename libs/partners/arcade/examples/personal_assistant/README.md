@@ -1,0 +1,112 @@
+# Personal assistant
+
+An assistant that boots with **no** access to your calendar, mail, or Slack, and
+acquires it as it needs it.
+
+```bash
+# from libs/partners/arcade
+uv run python examples/personal_assistant/assistant.py
+uv run python examples/personal_assistant/assistant.py "what's on my calendar today?"
+```
+
+Needs `ARCADE_API_KEY`, `ARCADE_BASE_URL`, and `ANTHROPIC_API_KEY` in
+`libs/partners/arcade/.env` — see `.env.example`. Tool select/search are
+staging-only, so `ARCADE_BASE_URL` matters.
+
+## What a real run looks like
+
+Asked what it would need for a morning brief:
+
+```
+· read_file {'file_path': '/skills/daily-brief/SKILL.md'}
+· arcade_select_tools {'tasks': ['list my calendar events for today',
+    'search my unread email from the last day',
+    'read recent messages in a slack channel']}
+
+Here's what got selected (nothing executed):
+
+Calendar  GoogleCalendar_ListEvents, MicrosoftOutlookCalendar_ListEventsInTimeRange, …
+Mail      Gmail_ListEmailsByHeader, OutlookMail_SearchEmails, …
+Slack     Slack_GetMessages, SlackApi_SearchSlackMessages, …
+
+There's overlap across Google/Microsoft variants since I don't yet know which
+stack you're actually on — say the word and I'll run the brief.
+```
+
+Worth noticing: it read the skill, folded three related needs into **one**
+discovery call because the skill told it to, and spotted the Google/Microsoft
+ambiguity on its own. None of those twelve tool names appear anywhere in this
+example's code.
+
+## The pieces
+
+| File | Role |
+|---|---|
+| `assistant.py` | Agent assembly plus a REPL that owns the sign-in pause |
+| `profile.yaml` | Discovery-profile overlay — tone and budget, no renames |
+| `workspace/AGENTS.md` | Standing memory: who you are, how you want things done |
+| `workspace/skills/daily-brief/SKILL.md` | A procedure that names no tools |
+| `workspace/notes/` | Where the assistant writes drafts |
+
+### Discovery is the only way in
+
+`ArcadeMiddleware` gives the model four meta-tools. Concrete tools arrive by
+promotion — after `arcade_select_tools`, they are ordinary tools with their real
+schemas, called by name. The system prompt leans on this explicitly: *don't tell
+Sam you lack access to something you haven't tried selecting for.*
+
+### The skill names no tools
+
+`daily-brief/SKILL.md` says "discover a calendar-listing tool", never
+`GoogleCalendar_ListEvents`. So the skill keeps working when the catalog changes,
+when a gateway exposes Outlook instead of Google, or when a toolkit is renamed.
+That is the payoff of writing procedures against capabilities instead of names.
+
+### The host owns authorization, not the model
+
+`auth_mode="interrupt"` means an unconnected account raises a LangGraph
+`interrupt`. `assistant.py` catches it, prints the sign-in URL, waits for you,
+and resumes with `Command(resume=...)`:
+
+```
+GoogleCalendar needs to be connected.
+  Open: https://arcade.dev/auth/…
+  Press enter once you've authorized (or ctrl-c to skip):
+```
+
+The alternative — `auth_mode="message"`, the default — hands the URL to the model
+and trusts it to relay and wait. Fine for a server, worse for a CLI. Interrupt
+mode requires a checkpointer, which is why it isn't the default.
+
+`_run_turn` loops on this, so a request touching three unconnected accounts
+prompts three times and then completes.
+
+### The profile overlay is small on purpose
+
+It sets `max_promoted: 12` and `select_limit: 4`, because a brief legitimately
+needs calendar, mail, and chat schemas at once, and rewrites the prompt to add
+one rule the bundled profile has no opinion about: reads are free, writes get
+confirmed first. It inherits every tool name, argument schema, and other template
+from the bundled profile.
+
+### Memory and the filesystem
+
+`FilesystemBackend(root_dir=workspace/)` means `/AGENTS.md` and `/skills` are
+real files you can edit between runs — no rebuild. `AGENTS.md` is loaded into the
+system prompt at startup, so standing preferences ("the team channel means #eng")
+don't need repeating.
+
+`InMemorySaver` keeps the thread alive across REPL turns, so the discovered
+catalog persists — ask about calendar, then about mail, and the calendar tools
+are still callable. Swap in a persistent checkpointer to keep it across restarts.
+
+## Adapting it
+
+- **Different persona** — edit `SYSTEM_PROMPT` and `workspace/AGENTS.md`.
+- **More procedures** — drop another directory under `workspace/skills/`.
+- **Scope the tools** — set `ARCADE_GATEWAY_ID` to restrict selection to one
+  gateway's catalog.
+- **Run it as a service** — drop `auth_mode="interrupt"` back to the default,
+  swap `FilesystemBackend` for `StateBackend`, and use a real checkpointer.
+  `FilesystemBackend` gives the agent direct disk access and suits a local CLI,
+  not a web server.

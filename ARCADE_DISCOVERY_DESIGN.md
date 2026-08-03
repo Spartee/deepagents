@@ -189,6 +189,108 @@ re-select when the domain shifts; always check the catalog before claiming a
 capability is unavailable. Drop: `query_id` threading, `@version` verbatim,
 "never invoke by name".
 
+## 3a. Diagrams
+
+### The promotion loop
+
+The model's tool list changes between turns. That is the mechanism.
+
+```mermaid
+sequenceDiagram
+    participant M as model
+    participant MW as ArcadeMiddleware
+    participant S as ArcadeState
+    participant A as Arcade
+
+    Note over M: turn 1 — sees 4 meta-tools
+    M->>MW: arcade_select_tools(tasks=[...])
+    MW->>A: POST /v1/tools/select
+    A-->>MW: ranked tools + parameter schemas
+    MW->>S: write catalog + promotion order
+    MW-->>M: one-line digest per tool (no schema)
+
+    Note over M: turn 2 — wrap_model_call appends<br/>the promoted tools as real definitions
+    M->>MW: Slack_SendMessage(channel, text)
+    MW->>A: POST /v1/tools/execute
+    A-->>MW: result
+    MW-->>M: tool result
+```
+
+The digest and the schema travel by different routes on purpose. The digest is
+prose in a tool result; the schema is a tool definition. Models read schemas
+reliably in the second channel and unreliably in the first.
+
+### Layers
+
+```mermaid
+flowchart TB
+    subgraph host["deepagents"]
+        AG["create_deep_agent"]
+        WMC["wrap_model_call<br/><i>advertises promoted tools</i>"]
+        WTC["wrap_tool_call<br/><i>executes them</i>"]
+    end
+
+    subgraph pkg["deepagents-arcade"]
+        PROF["profile.yaml<br/><i>every model-facing string</i>"]
+        MW["ArcadeMiddleware<br/><i>binds to roles, not names</i>"]
+        ST["ArcadeState<br/><i>catalog + promotion window</i>"]
+        PROTO["ArcadeProvider<br/><i>select · search · execute</i>"]
+        EP["EngineProvider"]
+        HP["HubProvider"]
+        SP["StaticProvider"]
+        CONV["parameters_to_json_schema"]
+    end
+
+    subgraph arcade["Arcade"]
+        ENG["Engine REST<br/><i>/v1/tools/select</i>"]
+        HUB["hub MCP<br/><i>Arcade_SelectTools</i>"]
+    end
+
+    AG --> MW
+    PROF -.-> MW
+    MW --- WMC
+    MW --- WTC
+    MW <--> ST
+    MW --> PROTO
+    PROTO --> EP
+    PROTO --> HP
+    PROTO --> SP
+    EP --> CONV
+    CONV --> ENG
+    HP --> HUB
+    SP --> MEM["in-memory catalog"]
+```
+
+`parameters_to_json_schema` sits only on the Engine path. The hub returns real
+JSON Schema; the Engine returns an Arcade parameter list, and conflating the two
+is what shipped broken.
+
+### Authorization
+
+Two modes, because a CLI and a server want opposite things.
+
+```mermaid
+flowchart TB
+    EX["execute"] --> Q{"auth required?"}
+    Q -->|no| OK["return result"]
+    Q -->|yes| MODE{"auth_mode"}
+
+    MODE -->|message<br/><i>default</i>| MSG["tool error carrying the URL<br/><i>model relays it and waits</i>"]
+
+    MODE -->|interrupt| INT["raise LangGraph interrupt<br/><i>host renders sign-in</i>"]
+    INT --> RES["Command(resume=...)"]
+    RES --> RERUN["node re-executes from the top<br/><i>the retry is implicit</i>"]
+    RERUN --> Q2{"still unauthorized?"}
+    Q2 -->|no| OK
+    Q2 -->|yes| MSG
+```
+
+The subtlety worth writing down: LangGraph re-runs the whole tool node on resume,
+so the provider call at the top of the node *is* the retry. An explicit retry
+after `interrupt()` returns produces a third call. On the second pass
+`interrupt()` returns rather than raising, so a still-unauthorized tool falls
+through to the message path instead of pausing forever.
+
 ## 4. Migration from the three `sam/*` branches
 
 | Branch | Disposition |

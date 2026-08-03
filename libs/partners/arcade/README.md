@@ -106,6 +106,19 @@ every tool:
 uv run python examples/profile_override.py
 ```
 
+## Examples
+
+| Example | Needs credentials | Shows |
+|---|---|---|
+| `examples/promotion_demo.py` | no | The two-turn loop, printed turn by turn |
+| `examples/profile_override.py` | no | Renaming every tool via a YAML overlay |
+| `examples/personal_assistant/` | yes | A full assistant: skills, memory, auth interrupts, REPL |
+| `examples/live_agent.py` | yes | Smallest real-model, real-Engine run |
+
+[`examples/personal_assistant/`](examples/personal_assistant/) is the one to read
+if you want to see the integration used in anger — a skill that names no tools,
+`AGENTS.md` as standing memory, and a REPL that owns the sign-in pause.
+
 A profile declares the execution model it was written for. Loading one marked
 `mode: envelope` raises rather than silently instructing the model to thread
 `query_id` through a tool that no longer takes it.

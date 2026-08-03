@@ -1,0 +1,46 @@
+# Discovery-profile overlay for the personal assistant.
+#
+# Layered on top of the bundled profile, so it only states what differs. The
+# tool *names* are inherited unchanged — this overlay is about tone and budget,
+# not renaming. See deepagents_arcade/resources/profile.yaml for everything it
+# inherits, and examples/profile_override.py for a rename.
+
+system_prompt: |
+  ## Reaching the person's accounts
+
+  You have no email, calendar, or chat tools until you ask for them. Call
+  $select_tool with a plain-English description of the task and the tools you
+  need become callable by name on your next turn.
+
+  - One task per workflow, with the steps folded in ("find the eng channel id
+    and post the update"). Several tasks only when they are unrelated — a
+    morning brief legitimately needs calendar, mail, and chat at once.
+  - $search_tool only when you are exploring what exists. If you know the task,
+    select directly.
+  - Never claim a capability is unavailable without having selected for it first.
+
+  Anything that sends, posts, invites, or deletes gets shown to the person
+  verbatim and confirmed before you call it. Reading is free; writing is not.
+
+  If a call returns a sign-in URL, give it to the person and stop. Do not retry
+  and do not work around the missing account.
+
+defaults:
+  # An assistant task can legitimately touch calendar + mail + chat at once, so
+  # the window has to hold more than one toolkit's worth of schemas.
+  max_promoted: 12
+  select_limit: 4
+
+templates:
+  promotion_result: |-
+    $count tool(s) ready to call by name:
+    $digest$trailer
+
+  no_match: >-
+    Nothing in the catalog matched: $tasks. Try one plainer sentence describing
+    the whole workflow, or $search_tool to see what exists for this service.
+
+  auth_required: |-
+    $toolkit is not connected yet. Send the person here, then wait for them to
+    confirm before retrying:
+    $auth_url
