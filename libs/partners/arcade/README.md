@@ -1,0 +1,226 @@
+# deepagents-arcade
+
+Semantic access to the [Arcade](https://arcade.dev) tool catalog for Deep Agents.
+
+Instead of binding hundreds of integration tools up front, the agent gets four
+meta-tools. It describes a task in plain English, and the tools it needs become
+ordinary callable tools with their real schemas.
+
+```python
+from deepagents import create_deep_agent
+from deepagents_arcade import ArcadeMiddleware, EngineProvider
+
+agent = create_deep_agent(
+    model="claude-sonnet-5",
+    middleware=[ArcadeMiddleware(provider=EngineProvider())],
+)
+
+agent.invoke({"messages": [{"role": "user", "content": "post a deploy update in #eng"}]})
+```
+
+## How it works
+
+**Turn 1** — the model sees only the meta-tools:
+
+```
+arcade_select_tools  arcade_search_tools  arcade_tool_schema  arcade_use_tool
+```
+
+It calls `arcade_select_tools(tasks=["find the eng channel id and post a status update"])`.
+Arcade's selector (Condex, behind `POST /v1/tools/select`) returns ranked tools
+with full JSON schemas. The middleware writes them to agent state and returns a
+one-line digest per tool — not the schemas.
+
+**Turn 2** — the schemas arrive as real tool definitions:
+
+```
+arcade_select_tools  …  Slack_ListChannels  Slack_SendMessage
+```
+
+The model calls `Slack_SendMessage(channel="C123", text="…")` directly. That
+step is *promotion*, and it is the point of the package: the schema travels
+through the tool-definition channel, where models are trained to read schemas,
+rather than as prose inside a tool result.
+
+Because promoted tools aren't registered with the agent's `ToolNode`, the
+middleware executes them in `wrap_tool_call` — the pattern LangChain documents
+for middleware-supplied dynamic tools.
+
+See it for yourself, no credentials needed:
+
+```bash
+uv run python examples/promotion_demo.py
+```
+
+## What this buys you over an execution envelope
+
+The usual shape for this pattern is `SelectTools` → `UseTool(tool_name, inputs, query_id)`.
+Promotion removes the envelope, and with it a set of recurring model errors:
+
+| Envelope approach | With promotion |
+|---|---|
+| Thread `query_id` from select through to execute | No `query_id` in the model's hands |
+| Pass `Slack.SendMessage@2.3.0` verbatim, never strip `@version` | Model calls `Slack_SendMessage`; the FQN stays server-side |
+| "Never invoke a discovered tool by name" | Calling by name is the only path |
+| Schema read out of a tool result | Schema arrives as a tool definition |
+
+`arcade_use_tool` still exists, as a fallback for tools that have aged out of
+the promotion window or that the model names from memory.
+
+## No prompts or tool definitions in the code
+
+Every model-facing string — the system prompt, all four meta-tool names,
+descriptions and argument schemas, and each runtime message — lives in
+[`resources/profile.yaml`](deepagents_arcade/resources/profile.yaml), not in
+Python. The middleware binds to **roles** (`select`, `search`, `schema`,
+`execute`), so a profile may rename or reword anything without a code change.
+
+Override by layering. Overlays deep-merge, so a fragment that sets one key
+inherits everything else:
+
+```python
+from deepagents_arcade import load_profile
+
+profile = load_profile({
+    "tools": {"select": {"name": "find_capability"}},
+    "defaults": {"max_promoted": 4},
+})
+ArcadeMiddleware(provider=EngineProvider(), profile=profile)
+```
+
+Layers resolve lowest priority first:
+
+1. `resources/profile.yaml`, bundled with the package
+2. `~/.config/arcade/deepagents-profile.yaml`
+3. the file named by `$ARCADE_DISCOVERY_PROFILE`
+4. mappings or paths passed to `load_profile()`
+
+So a deployment can reword the prompt with an env var and no redeploy. A
+server-fetched profile slots in as another layer between 3 and 4 once the Engine
+serves one.
+
+See it happen — the same agent code run twice, once with an overlay that renames
+every tool:
+
+```bash
+uv run python examples/profile_override.py
+```
+
+A profile declares the execution model it was written for. Loading one marked
+`mode: envelope` raises rather than silently instructing the model to thread
+`query_id` through a tool that no longer takes it.
+
+## Configuration
+
+```python
+ArcadeMiddleware(
+    provider=EngineProvider(),
+    profile=None,  # defaults to load_profile()
+    max_promoted=None,  # promotion budget; defaults to the profile's value
+    select_limit=None,  # top_k per task
+    search_limit=None,
+    user_id=None,  # Arcade identity to execute as
+    include_system_prompt=True,
+)
+```
+
+Constructor arguments win over the profile. `max_promoted` bounds how much
+schema the model carries per call; tools past the window stay in
+`arcade_catalog` and come back via the schema tool or another selection.
+
+## Providers
+
+| Provider | Use for |
+|---|---|
+| `EngineProvider` | Arcade Cloud or a self-hosted Engine over REST. Reads `ARCADE_API_KEY`, `ARCADE_BASE_URL`, `ARCADE_USER_ID`, `ARCADE_GATEWAY_ID`. |
+| `HubProvider` | Arcade's hub MCP server. OAuth, gateway scoping, and per-user auth are handled server-side. |
+| `StaticProvider` | Tests and offline demos. In-memory catalog, keyword scoring, no network. |
+
+### Using the hub
+
+`HubProvider` does not open the MCP connection. Session lifecycle, reconnection,
+and the OAuth handshake already exist in `deepagents-code`, so it takes a
+`ToolCaller` — anything that invokes a named MCP tool — and the host supplies
+whichever client it already runs:
+
+```python
+from deepagents_arcade import ArcadeMiddleware, HubProvider
+
+provider = HubProvider(caller=session.call_tool)
+ArcadeMiddleware(provider=provider)
+```
+
+Add the hub to your own `.mcp.json` and `deepagents-code` handles sign-in, via
+the `ArcadeProvider` entry in `mcp_providers/_registry.py`:
+
+```json
+{
+  "mcpServers": {
+    "arcade": { "type": "http", "url": "https://hub.arcade.dev/mcp" }
+  }
+}
+```
+
+That provider matches `arcade.dev`, `arcadestaging.dev`, and `bosslevel.dev`
+hosts, pins the loopback port Arcade's OAuth app registers, and names the agent
+on the consent screen. Suffix matching is anchored on a dot boundary, so a
+lookalike host like `arcade.dev.example.com` falls through to the generic policy.
+
+The hub speaks the envelope model, so `HubProvider.execute` sends `query_id`.
+Promotion keeps that out of the model's hands, but the client still carries it,
+so Condex selection logs correlate discovery with execution.
+
+## Authorization
+
+Most toolkits need a one-time user grant. Two ways to surface it:
+
+```python
+ArcadeMiddleware(provider=..., auth_mode="message")    # default
+ArcadeMiddleware(provider=..., auth_mode="interrupt")  # host-owned pause
+```
+
+`message` returns the sign-in URL to the model as a tool error, with instructions
+to relay it and wait. It works anywhere, but depends on the model behaving.
+
+`interrupt` raises a LangGraph `interrupt` so a CLI or UI renders sign-in and
+resumes — the host owns the pause. **Requires a checkpointer.** The payload is:
+
+```python
+{
+    "type": "arcade_authorization_required",  # AUTH_INTERRUPT_TYPE
+    "tool": "GoogleCalendar_ListEvents",
+    "toolkit": "GoogleCalendar",
+    "auth_url": "https://arcade.dev/auth/...",
+    "message": "<rendered auth_required template>",
+}
+```
+
+Resume with `Command(resume=...)`. LangGraph re-executes the tool node on resume,
+so the retry is automatic; if the tool is still unauthorized it degrades to the
+message path rather than pausing again.
+
+## State
+
+`ArcadeMiddleware` adds two keys:
+
+- `arcade_catalog` — discovered schemas keyed by advertised name. Reducer-merged,
+  so parallel selections in one turn accumulate instead of clobbering.
+- `arcade_promoted` — promotion order, oldest first. Re-selecting a tool moves it
+  to the end rather than duplicating it.
+
+Both live in LangGraph state, so they checkpoint with the thread and are visible
+to `wrap_model_call` without scanning message history.
+
+## Development
+
+```bash
+make test          # unit tests
+make lint          # ruff check + format --diff + ty
+make format
+
+# Integration tests hit a real Engine; skipped without a key.
+ARCADE_API_KEY=... make integration_test
+
+# How often does promotion invalidate the cacheable prompt prefix?
+uv run python scripts/measure_prefix_stability.py
+```
