@@ -215,21 +215,48 @@ capability is unavailable. Drop: `query_id` threading, `@version` verbatim,
 
 ## 6. Build status
 
-Implemented in `libs/partners/arcade` (`deepagents-arcade`). `make lint`,
-`make test` (57 unit tests), and `ty` all pass; `examples/promotion_demo.py`
-runs the whole loop with no credentials.
+Implemented in `libs/partners/arcade` (`deepagents-arcade`), plus an OAuth
+provider in `libs/code`. `make lint`, `make test` (116 unit tests), and `ty` all
+pass in both packages.
 
 | Step | Status |
 |---|---|
 | Profile: all model-facing text as layered YAML data | **Done.** See §7. |
-| Layer 1 `EngineProvider` + `SelectedTool` normalization | **Done.** `select`/`search` go to `/v1/tools/select` and `/v1/tools/search`; execute and authorize use typed `arcadepy` resources. Wire contract pinned by stub-client tests. |
+| `EngineProvider` + `SelectedTool` normalization | **Done.** Wire contract pinned by stub-client tests. |
 | `StaticProvider` (offline catalog) | **Done.** Not in the original design; added so the loop is testable and demoable without network. |
-| `ArcadeMiddleware` + promotion | **Done.** Verified end-to-end against a real `create_deep_agent` graph with a scripted model. |
-| Name repair, auth prompts, error shaping | **Done**, except auth-as-`interrupt` (see Layer 2b). |
-| `HubBackend` | **Not started.** Protocol seam is in place. |
-| `libs/code` CLI wiring + OAuth provider entry | **Not started.** |
+| `ArcadeMiddleware` + promotion | **Done.** Verified end-to-end against a real `create_deep_agent` graph. |
+| Name repair and error shaping | **Done.** |
+| Subagent state propagation | **Done — verified, no defect.** Catalog reaches children and their discoveries merge back. Pinned by `test_subagents.py`. |
+| Prompt-prefix stability measurement | **Done (structural).** `scripts/measure_prefix_stability.py`. See below. |
+| `HubProvider` | **Done.** Adapts the hub's three MCP meta-tools; takes a `ToolCaller` rather than owning the session. |
+| `libs/code` OAuth provider | **Done.** `mcp_providers/arcade.py`, registered ahead of `GenericProvider`. |
+| Auth as a LangGraph `interrupt` | **Done.** Opt-in `auth_mode="interrupt"`; requires a checkpointer. |
+| Live Engine integration run | **Not done — blocked.** No Engine API key or local Engine available. |
+| A/B against the envelope model | **Not done — blocked.** Needs model access. |
 | Skills `allowed-tools` pre-seeding | **Not started.** |
-| Prompt-cache and token measurement | **Not started.** This is the gate on defaulting promotion on. |
+| Engine-served profile endpoint | **Not started.** Gated on the A/B above. |
+
+### Measured: prompt-prefix stability
+
+`scripts/measure_prefix_stability.py`, 60-tool synthetic catalog. Structural
+only — it records the exact `(system_message, tools)` pair per model call and
+reports when it changed. Live cache-hit rates still need a real API run.
+
+| configuration | calls | busts | reusable | first B | peak B |
+|---|---|---|---|---|---|
+| promotion, 1 selection + 8 calls | 10 | 1 | 89% | 13,288 | 15,491 |
+| promotion, 3 selections + 3 calls | 13 | 3 | 75% | 13,288 | 17,725 |
+| promotion, 3 selections, window=2 | 13 | 3 | 75% | 13,288 | 14,205 |
+| promotion, 6 selections + 1 call | 13 | 6 | 50% | 13,288 | 20,367 |
+| all 60 tools bound up front | 10 | 0 | 100% | 35,975 | 35,975 |
+
+Reading it: the prefix changes only when a selection promotes something new, so
+one selection in a ten-call conversation leaves 89% of transitions cacheable.
+Binding the catalog up front never busts but carries a 2.7x larger prefix on
+every call, cached or not. The pathological case is many selections in
+succession — and a tight window makes it worse, because eviction rewrites the
+tool list even when nothing new was found. Keep `max_promoted` comfortably above
+the number of tools one task needs.
 
 ### Verified vs. assumed
 

@@ -106,6 +106,16 @@ filterwarnings = []
     "PLR2004",  # literals in assertions are the point
     "ARG002",   # stub signatures must match the interface they stand in for
 ]
+"scripts/**/*.py" = [
+    "D",        # docstrings
+    "T201",     # print is the output of a measurement tool
+    "INP001",   # scripts are not a package
+    "ARG002",   # fake-model signatures must match BaseChatModel
+    "TC003",    # runtime annotations on a pydantic model
+    "PERF401",
+    "RUF007",
+    "E501",
+]
 "examples/**/*.py" = [
     "D",        # docstrings
     "T201",     # print is the output of a demo

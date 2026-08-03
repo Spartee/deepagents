@@ -7,6 +7,7 @@ spec-compliant servers always resolve to a usable policy.
 
 from __future__ import annotations
 
+from deepagents_code.mcp_providers.arcade import ArcadeProvider
 from deepagents_code.mcp_providers.base import GenericProvider, OAuthProvider
 from deepagents_code.mcp_providers.github import GitHubProvider
 from deepagents_code.mcp_providers.slack import SlackProvider
@@ -14,6 +15,7 @@ from deepagents_code.mcp_providers.slack import SlackProvider
 _REGISTRY: tuple[OAuthProvider, ...] = (
     SlackProvider(),
     GitHubProvider(),
+    ArcadeProvider(),
     GenericProvider(),
 )
 """Ordered provider list; `GenericProvider` must stay last as the fallback."""

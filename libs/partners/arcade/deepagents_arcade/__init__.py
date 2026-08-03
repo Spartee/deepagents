@@ -23,6 +23,7 @@ Example:
 
 from deepagents_arcade._schema import SelectedTool, SelectedToolDict, parse_tools
 from deepagents_arcade._version import __version__
+from deepagents_arcade.hub import HubProvider, HubToolNames, ToolCaller
 from deepagents_arcade.middleware import (
     REQUIRED_TEMPLATES,
     ArcadeMiddleware,
@@ -57,11 +58,14 @@ __all__ = [
     "Defaults",
     "DiscoveryProfile",
     "EngineProvider",
+    "HubProvider",
+    "HubToolNames",
     "MetaTool",
     "ProfileError",
     "SelectedTool",
     "SelectedToolDict",
     "StaticProvider",
+    "ToolCaller",
     "ToolExecution",
     "ToolRole",
     "__version__",

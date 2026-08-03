@@ -128,22 +128,76 @@ Constructor arguments win over the profile. `max_promoted` bounds how much
 schema the model carries per call; tools past the window stay in
 `arcade_catalog` and come back via the schema tool or another selection.
 
-### Providers
+## Providers
 
 | Provider | Use for |
 |---|---|
-| `EngineProvider` | Arcade Cloud or a self-hosted Engine. Reads `ARCADE_API_KEY`, `ARCADE_BASE_URL`, `ARCADE_USER_ID`, `ARCADE_GATEWAY_ID`. |
+| `EngineProvider` | Arcade Cloud or a self-hosted Engine over REST. Reads `ARCADE_API_KEY`, `ARCADE_BASE_URL`, `ARCADE_USER_ID`, `ARCADE_GATEWAY_ID`. |
+| `HubProvider` | Arcade's hub MCP server. OAuth, gateway scoping, and per-user auth are handled server-side. |
 | `StaticProvider` | Tests and offline demos. In-memory catalog, keyword scoring, no network. |
 
-A hub-backed provider (`hub.arcade.dev/mcp` over MCP, reusing the OAuth and
-session machinery in `deepagents-code`) fits behind the same protocol and is the
-natural next implementation.
+### Using the hub
+
+`HubProvider` does not open the MCP connection. Session lifecycle, reconnection,
+and the OAuth handshake already exist in `deepagents-code`, so it takes a
+`ToolCaller` — anything that invokes a named MCP tool — and the host supplies
+whichever client it already runs:
+
+```python
+from deepagents_arcade import ArcadeMiddleware, HubProvider
+
+provider = HubProvider(caller=session.call_tool)
+ArcadeMiddleware(provider=provider)
+```
+
+Add the hub to your own `.mcp.json` and `deepagents-code` handles sign-in, via
+the `ArcadeProvider` entry in `mcp_providers/_registry.py`:
+
+```json
+{
+  "mcpServers": {
+    "arcade": { "type": "http", "url": "https://hub.arcade.dev/mcp" }
+  }
+}
+```
+
+That provider matches `arcade.dev`, `arcadestaging.dev`, and `bosslevel.dev`
+hosts, pins the loopback port Arcade's OAuth app registers, and names the agent
+on the consent screen. Suffix matching is anchored on a dot boundary, so a
+lookalike host like `arcade.dev.example.com` falls through to the generic policy.
+
+The hub speaks the envelope model, so `HubProvider.execute` sends `query_id`.
+Promotion keeps that out of the model's hands, but the client still carries it,
+so Condex selection logs correlate discovery with execution.
 
 ## Authorization
 
-Most toolkits need a one-time user grant. When Arcade returns a sign-in URL, the
-middleware hands it to the model with instructions to give it to the user and
-wait rather than retry. Arcade remembers the grant per `user_id`.
+Most toolkits need a one-time user grant. Two ways to surface it:
+
+```python
+ArcadeMiddleware(provider=..., auth_mode="message")    # default
+ArcadeMiddleware(provider=..., auth_mode="interrupt")  # host-owned pause
+```
+
+`message` returns the sign-in URL to the model as a tool error, with instructions
+to relay it and wait. It works anywhere, but depends on the model behaving.
+
+`interrupt` raises a LangGraph `interrupt` so a CLI or UI renders sign-in and
+resumes — the host owns the pause. **Requires a checkpointer.** The payload is:
+
+```python
+{
+    "type": "arcade_authorization_required",  # AUTH_INTERRUPT_TYPE
+    "tool": "GoogleCalendar_ListEvents",
+    "toolkit": "GoogleCalendar",
+    "auth_url": "https://arcade.dev/auth/...",
+    "message": "<rendered auth_required template>",
+}
+```
+
+Resume with `Command(resume=...)`. LangGraph re-executes the tool node on resume,
+so the retry is automatic; if the tool is still unauthorized it degrades to the
+message path rather than pausing again.
 
 ## State
 
@@ -163,4 +217,10 @@ to `wrap_model_call` without scanning message history.
 make test          # unit tests
 make lint          # ruff check + format --diff + ty
 make format
+
+# Integration tests hit a real Engine; skipped without a key.
+ARCADE_API_KEY=... make integration_test
+
+# How often does promotion invalidate the cacheable prompt prefix?
+uv run python scripts/measure_prefix_stability.py
 ```

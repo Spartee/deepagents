@@ -27,12 +27,12 @@ what lets their definitions be pure data rather than decorated functions.
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Annotated, Any, NotRequired
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired
 
 from langchain.agents.middleware.types import AgentMiddleware, AgentState
 from langchain_core.messages import SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool
-from langgraph.types import Command
+from langgraph.types import Command, interrupt
 
 from deepagents_arcade._names import find_candidates
 from deepagents_arcade._schema import SelectedTool, SelectedToolDict
@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     )
     from langchain_core.tools import BaseTool
 
-    from deepagents_arcade.provider import ArcadeProvider
+    from deepagents_arcade.provider import ArcadeProvider, ToolExecution
 
 REQUIRED_TEMPLATES = (
     "auth_caveat",
@@ -72,6 +72,18 @@ REQUIRED_TEMPLATES = (
     "unknown_tool",
 )
 """Templates the middleware renders. `missing_templates` checks a profile."""
+
+AuthMode = Literal["message", "interrupt"]
+"""How an authorization requirement is surfaced.
+
+`message` returns the sign-in URL to the model as a tool error and relies on it
+to relay the URL and wait. `interrupt` raises a LangGraph `interrupt` so the
+*host* owns the pause and resume, which is what a CLI or UI wants — but it
+requires a checkpointer, so it is not the default.
+"""
+
+AUTH_INTERRUPT_TYPE = "arcade_authorization_required"
+"""`type` field on the interrupt payload, for hosts dispatching on it."""
 
 
 def _merge_catalog(
@@ -192,6 +204,7 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
         search_limit: int | None = None,
         user_id: str | None = None,
         include_system_prompt: bool = True,
+        auth_mode: AuthMode = "message",
     ) -> None:
         """Initialize the middleware.
 
@@ -211,6 +224,10 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
                 provider's own default.
             include_system_prompt: Append the profile's guidance to the system
                 message. Discovery still works without it, less reliably.
+            auth_mode: `"message"` hands the sign-in URL to the model as a tool
+                error. `"interrupt"` raises a LangGraph `interrupt` so the host
+                renders sign-in and resumes; it requires the graph to be
+                compiled with a checkpointer.
 
         Raises:
             ValueError: If `max_promoted` is not positive.
@@ -233,6 +250,7 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
         )
         self._user_id = user_id
         self._include_system_prompt = include_system_prompt
+        self._auth_mode = auth_mode
         self.tools = self._build_tools()
 
     @property
@@ -608,14 +626,28 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
         message_name: str,
     ) -> ToolMessage:
         """Run one tool and render its outcome for the model."""
-        result = self._provider.execute(selected.fqn, inputs, user_id=self._user_id)
+        result = self._run(selected, inputs)
+
+        if result.auth_required and self._auth_mode == "interrupt":
+            # Hand the pause to the host. LangGraph re-executes this whole node
+            # on resume, so `self._run` above has already retried by the time we
+            # get here a second time — no explicit retry belongs in this branch.
+            # On that second pass `interrupt` returns the resume value instead of
+            # raising, so a still-unauthorized tool falls through to the message
+            # path below rather than pausing again forever.
+            interrupt(
+                {
+                    "type": AUTH_INTERRUPT_TYPE,
+                    "tool": selected.name,
+                    "toolkit": selected.toolkit,
+                    "auth_url": result.auth_url,
+                    "message": self._auth_text(selected, result.auth_url),
+                }
+            )
+
         if result.auth_required:
             return ToolMessage(
-                content=self._profile.render(
-                    "auth_required",
-                    toolkit=selected.toolkit or selected.name,
-                    auth_url=result.auth_url,
-                ),
+                content=self._auth_text(selected, result.auth_url),
                 name=message_name,
                 tool_call_id=call_id,
                 status="error",
@@ -634,6 +666,23 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
             name=message_name,
             tool_call_id=call_id,
             status="success",
+        )
+
+    def _run(self, selected: SelectedTool, inputs: dict[str, Any]) -> ToolExecution:
+        """Execute one tool through the provider."""
+        return self._provider.execute(
+            selected.fqn,
+            inputs,
+            user_id=self._user_id,
+            query_id=selected.query_id,
+        )
+
+    def _auth_text(self, selected: SelectedTool, auth_url: str) -> str:
+        """Render the authorization prompt for a tool."""
+        return self._profile.render(
+            "auth_required",
+            toolkit=selected.toolkit or selected.name,
+            auth_url=auth_url,
         )
 
     def _render_value(self, value: Any) -> str:
@@ -695,4 +744,10 @@ def _append_system_text(request: ModelRequest[Any], text: str) -> Any:
     return existing
 
 
-__all__ = ["REQUIRED_TEMPLATES", "ArcadeMiddleware", "ArcadeState"]
+__all__ = [
+    "AUTH_INTERRUPT_TYPE",
+    "REQUIRED_TEMPLATES",
+    "ArcadeMiddleware",
+    "ArcadeState",
+    "AuthMode",
+]

@@ -372,8 +372,9 @@ class TestAuthAndErrors:
                 inputs: dict[str, Any],
                 *,
                 user_id: str | None = None,
+                query_id: str = "",
             ) -> ToolExecution:
-                del fqn, inputs, user_id
+                del fqn, inputs, user_id, query_id
                 return ToolExecution(
                     success=False,
                     auth_required=True,

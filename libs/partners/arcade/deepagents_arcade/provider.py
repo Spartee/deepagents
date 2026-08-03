@@ -89,6 +89,7 @@ class ArcadeProvider(Protocol):
         inputs: dict[str, Any],
         *,
         user_id: str | None = None,
+        query_id: str = "",
     ) -> ToolExecution:
         """Execute a tool by fully-qualified name.
 
@@ -96,6 +97,9 @@ class ArcadeProvider(Protocol):
             fqn: Fully-qualified Arcade tool name, version included.
             inputs: Tool inputs matching the tool's input schema.
             user_id: Arcade user identity to execute as.
+            query_id: Selection that surfaced this tool. Promotion keeps this
+                out of the model's hands, but passing it through preserves the
+                discovery-to-execution correlation Condex logs.
 
         Returns:
             The execution outcome, including any authorization prompt.
@@ -204,6 +208,7 @@ class EngineProvider:
         inputs: dict[str, Any],
         *,
         user_id: str | None = None,
+        query_id: str = "",
     ) -> ToolExecution:
         """Execute a tool, surfacing an authorization prompt when required.
 
@@ -211,10 +216,13 @@ class EngineProvider:
             fqn: Fully-qualified tool name, version included.
             inputs: Tool inputs.
             user_id: Override the provider's default user identity.
+            query_id: Ignored — `tools.execute` has no correlation field. The
+                Engine correlates by tool name and user instead.
 
         Returns:
             The execution outcome.
         """
+        del query_id
         effective_user = user_id or self._user_id
         kwargs: dict[str, Any] = {"tool_name": fqn, "input": inputs}
         if effective_user:
@@ -376,6 +384,7 @@ class StaticProvider:
         inputs: dict[str, Any],
         *,
         user_id: str | None = None,
+        query_id: str = "",
     ) -> ToolExecution:
         """Execute via the configured handler for `fqn`.
 
@@ -383,11 +392,12 @@ class StaticProvider:
             fqn: Fully-qualified tool name.
             inputs: Tool inputs.
             user_id: Ignored; present for protocol conformance.
+            query_id: Ignored; present for protocol conformance.
 
         Returns:
             The handler's result, or an error when no handler is registered.
         """
-        del user_id
+        del user_id, query_id
         handler = self._handlers.get(fqn)
         if handler is None:
             return ToolExecution(
