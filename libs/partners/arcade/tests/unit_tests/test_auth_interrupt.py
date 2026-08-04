@@ -156,3 +156,126 @@ class TestMessageModeIsStillDefault:
         assert AUTH_URL in executed.content
         # One attempt only — message mode never retries.
         assert provider.attempts == 1
+
+
+class _AuthPerTool(StaticProvider):
+    """Requires a grant once per tool, then succeeds for that tool.
+
+    Distinct from `_AuthThenSucceed`, which counts globally — with a shared
+    counter the second of two parallel calls succeeds on its first try and only
+    one interrupt is ever raised, which is not what a real account boundary does.
+    """
+
+    def __init__(self, tools: Any) -> None:
+        super().__init__(tools)
+        self.granted: set[str] = set()
+        self.attempts: list[str] = []
+
+    def execute(
+        self,
+        fqn: str,
+        inputs: dict[str, Any],
+        *,
+        user_id: str | None = None,
+        query_id: str = "",
+    ) -> ToolExecution:
+        del user_id, query_id
+        self.attempts.append(fqn)
+        if fqn not in self.granted:
+            self.granted.add(fqn)
+            return ToolExecution(success=False, auth_required=True, auth_url=AUTH_URL)
+        return ToolExecution(success=True, value={"ok": True, "sent": inputs})
+
+
+class TestParallelToolCalls:
+    """Two tools needing auth in one turn produce two pending interrupts.
+
+    Regression from a real session: the model asked both Google and Outlook for
+    tomorrow's events in a single AIMessage. Both needed a grant, so LangGraph
+    held two interrupts, and a bare `Command(resume=value)` raised
+    "When there are multiple pending interrupts, you must specify the interrupt
+    id when resuming." A host has to handle the plural case.
+    """
+
+    def _parallel_script(self) -> list[AIMessage]:
+        return [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "arcade_select_tools",
+                        # Both tools must be promoted, or the second call falls
+                        # through as an unknown tool and never interrupts.
+                        "args": {
+                            "tasks": [
+                                "list calendar events",
+                                "send a slack message",
+                            ]
+                        },
+                        "id": "c1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            # One message, two calls — this is what the model actually did.
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "GoogleCalendar_ListEvents",
+                        "args": {"min_end_datetime": "2026-08-04T00:00:00Z"},
+                        "id": "c2",
+                        "type": "tool_call",
+                    },
+                    {
+                        "name": "Slack_SendMessage",
+                        "args": {"channel": "#eng", "text": "hi"},
+                        "id": "c3",
+                        "type": "tool_call",
+                    },
+                ],
+            ),
+            AIMessage(content="done"),
+        ]
+
+    def _agent_with(self, provider: Any) -> Any:
+        model = GenericFakeChatModel(messages=iter(self._parallel_script()))
+        model.call_history = []
+        return create_deep_agent(
+            model=model,
+            middleware=[ArcadeMiddleware(provider=provider, auth_mode="interrupt")],
+            checkpointer=InMemorySaver(),
+        )
+
+    def test_both_calls_raise_their_own_interrupt(self) -> None:
+        agent = self._agent_with(_AuthPerTool(ALL_TOOLS))
+        config = {"configurable": {"thread_id": "p1"}}
+
+        result = agent.invoke({"messages": [HumanMessage(content="go")]}, config)
+
+        interrupts = result.get("__interrupt__") or []
+        assert len(interrupts) == 2, "expected one pause per unauthorized tool"
+        assert all(i.id for i in interrupts), "each interrupt needs an id to resume"
+        tools = {i.value["tool"] for i in interrupts}
+        assert tools == {"GoogleCalendar_ListEvents", "Slack_SendMessage"}
+
+    def test_resuming_with_a_map_of_ids_completes_both(self) -> None:
+        provider = _AuthPerTool(ALL_TOOLS)
+        agent = self._agent_with(provider)
+        config = {"configurable": {"thread_id": "p2"}}
+
+        first = agent.invoke({"messages": [HumanMessage(content="go")]}, config)
+        resume_map = {i.id: "authorized" for i in first["__interrupt__"]}
+        result = agent.invoke(Command(resume=resume_map), config)
+
+        assert not result.get("__interrupt__")
+        statuses = {
+            m.name: m.status
+            for m in result["messages"]
+            if isinstance(m, ToolMessage)
+            and m.name in {"GoogleCalendar_ListEvents", "Slack_SendMessage"}
+        }
+        assert statuses == {
+            "GoogleCalendar_ListEvents": "success",
+            "Slack_SendMessage": "success",
+        }

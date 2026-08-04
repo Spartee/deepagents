@@ -78,8 +78,29 @@ The alternative — `auth_mode="message"`, the default — hands the URL to the 
 and trusts it to relay and wait. Fine for a server, worse for a CLI. Interrupt
 mode requires a checkpointer, which is why it isn't the default.
 
-`_run_turn` loops on this, so a request touching three unconnected accounts
-prompts three times and then completes.
+`_run_turn` loops on this, so a request needing several grants in sequence
+completes after each one.
+
+**Several at once is the normal case.** A model routinely asks two services the
+same question in one turn — "check Google and Outlook for tomorrow" — and each
+unauthorized tool raises its own interrupt. LangGraph then rejects a bare
+`Command(resume=value)`:
+
+```
+RuntimeError: When there are multiple pending interrupts, you must specify the
+interrupt id when resuming.
+```
+
+So `_handle_interrupts` collects every pending pause, groups them by sign-in URL
+(two tools from one toolkit share a grant, so they prompt once), and resumes with
+a map keyed by interrupt id:
+
+```python
+payload = Command(resume={item.id: "authorized" for item in pending})
+```
+
+Interrupts that aren't Arcade authorization are reported and left alone rather
+than resumed blindly — this example is not a general human-in-the-loop host.
 
 ### The profile overlay is small on purpose
 

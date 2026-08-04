@@ -181,24 +181,61 @@ def _show_new_messages(messages: list[Any], seen: int) -> int:
     return len(messages)
 
 
-def _handle_interrupt(result: dict[str, Any]) -> bool:
-    """Render an authorization pause. Returns whether the caller should resume."""
-    interrupts = result.get("__interrupt__") or []
-    if not interrupts:
-        return False
-    payload = interrupts[0].value
-    if not isinstance(payload, dict) or payload.get("type") != AUTH_INTERRUPT_TYPE:
-        return False
+def _auth_interrupts(result: dict[str, Any]) -> tuple[list[Any], int]:
+    """Split pending interrupts into ours and everyone else's.
 
-    toolkit = payload.get("toolkit") or payload.get("tool") or "an account"
-    print(f"\n{BOLD}{toolkit} needs to be connected.{RESET}")
-    print(f"  Open: {payload.get('auth_url')}")
+    Returns:
+        The Arcade authorization interrupts, and a count of any others.
+    """
+    ours: list[Any] = []
+    others = 0
+    for pending in result.get("__interrupt__") or []:
+        value = pending.value
+        if isinstance(value, dict) and value.get("type") == AUTH_INTERRUPT_TYPE:
+            ours.append(pending)
+        else:
+            others += 1
+    return ours, others
+
+
+def _handle_interrupts(result: dict[str, Any]) -> dict[str, str] | None:
+    """Render every pending authorization pause and collect one resume value each.
+
+    A model routinely asks two services the same question in one turn — "check
+    Google and Outlook for tomorrow" — and each unauthorized tool raises its own
+    interrupt. LangGraph then refuses a bare `Command(resume=value)`, so the
+    resume has to be a map keyed by interrupt id.
+
+    Returns:
+        `{interrupt_id: value}` to resume with, or `None` to stop this turn.
+    """
+    pending, others = _auth_interrupts(result)
+    if others:
+        print(f"{DIM}  ({others} non-Arcade interrupt(s) left unhandled){RESET}")
+    if not pending:
+        return None
+
+    # Two tools from the same toolkit share one grant, so prompt once per URL
+    # rather than once per tool.
+    by_url: dict[str, list[Any]] = {}
+    for item in pending:
+        by_url.setdefault(str(item.value.get("auth_url") or ""), []).append(item)
+
+    count = len(by_url)
+    subject = "account needs" if count == 1 else "accounts need"
+    print(f"\n{BOLD}{count} {subject} to be connected.{RESET}")
+    for url, group in by_url.items():
+        toolkits = sorted(
+            {str(i.value.get("toolkit") or i.value.get("tool")) for i in group}
+        )
+        print(f"  {', '.join(toolkits)}")
+        print(f"    {url}")
     try:
-        input("  Press enter once you've authorized (or ctrl-c to skip): ")
+        input("  Press enter once you've authorized them (or ctrl-c to skip): ")
     except (EOFError, KeyboardInterrupt):
         print()
-        return False
-    return True
+        return None
+    return {item.id: "authorized" for item in pending}
 
 
 def _run_turn(agent: Any, payload: Any, config: dict[str, Any], seen: int) -> int:
@@ -206,12 +243,14 @@ def _run_turn(agent: Any, payload: Any, config: dict[str, Any], seen: int) -> in
     while True:
         result = agent.invoke(payload, config)
         seen = _show_new_messages(result.get("messages") or [], seen)
-        if not _handle_interrupt(result):
+        resume = _handle_interrupts(result)
+        if resume is None:
             catalog = sorted(result.get("arcade_catalog") or {})
             if catalog:
                 print(f"{DIM}  discovered so far: {', '.join(catalog[:8])}{RESET}")
             return seen
-        payload = Command(resume="authorized")
+        # A map, not a bare value: several tools can be waiting at once.
+        payload = Command(resume=resume)
 
 
 def main() -> int:

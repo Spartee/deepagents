@@ -285,6 +285,13 @@ flowchart TB
     Q2 -->|yes| MSG
 ```
 
+Parallel tool calls make this plural. A model asking two services the same
+question in one turn produces one interrupt per unauthorized tool, and LangGraph
+then refuses a bare `Command(resume=value)` — the resume must be a map keyed by
+interrupt id. A host that renders only `__interrupt__[0]` and resumes with a
+single value crashes, which is exactly what the first version of
+`examples/personal_assistant` did.
+
 The subtlety worth writing down: LangGraph re-runs the whole tool node on resume,
 so the provider call at the top of the node *is* the retry. An explicit retry
 after `interrupt()` returns produces a third call. On the second pass
