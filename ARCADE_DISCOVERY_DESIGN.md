@@ -430,6 +430,42 @@ The pattern worth noting: the integration tests assert that discovery *works*.
 None of them asserted anything about how an *error* reads to a model, which is
 where all three of these lived.
 
+### Found by a real session: top_k changes the ranking
+
+An assistant asked to find house cleaners reported that it had no web search
+tool. `GoogleSearch.Search` was in the catalog the whole time.
+
+The cause is not ranking quality and not a missing capability. `POST
+/v1/tools/select` treats `top_k` as more than a cutoff — it changes the ordering.
+Measured against staging, for "search the web for reputable house cleaning
+services in San Francisco near Rincon Hill that can be scheduled by tomorrow":
+
+| `top_k` | Result |
+|---|---|
+| 10 | `GoogleSearch_Search` at **rank 1** |
+| 6 | absent — Freshdesk, Insightly, Apollo, AshbyApi, SquareupApi |
+| 4 | absent — same CRM tools |
+
+It is not a prefix relationship. `top_k=4` is not the first four of `top_k=10`;
+the whole ordering differs. The same holds on unrelated tasks — at `top_k=3` a
+Slack request returns `SlackApi_SendSlackMessage` where `top_k=10` correctly
+prefers `Slack_SendMessage`, and a calendar request reorders too.
+
+So the personal-assistant profile setting `select_limit: 4` to save tokens was
+silently buying worse selection, to the point where the agent told a user a
+capability did not exist.
+
+Fixed client-side: `EngineProvider.select` now requests at least
+`MIN_SELECT_TOP_K` (10) regardless of the caller's limit, then trims locally. The
+model still sees a small set, but it is the top of a well-ranked list rather than
+the whole of a badly ranked one. `GoogleSearch_Search` returns at rank 1 with
+`limit=4` after the change.
+
+Worth raising with the Engine team: a caller cannot reasonably be expected to
+know that asking for fewer results yields different ones. Either `top_k` should
+be a pure cutoff applied after ranking, or the retrieval depth should be a
+separate parameter from the return count.
+
 ### Note on environments
 
 Engine tool select/search are **staging-only** — `api.bosslevel.dev`, not

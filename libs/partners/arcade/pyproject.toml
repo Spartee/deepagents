@@ -125,6 +125,7 @@ filterwarnings = []
 ]
 "examples/**/*.py" = [
     "D",        # docstrings
+    "PLC0415",  # the token-counter import is deferred; a cost readout is optional
     "T201",     # print is the output of a demo
     "INP001",   # examples are scripts, not a package
     "ARG002",   # fake-model signatures must match BaseChatModel

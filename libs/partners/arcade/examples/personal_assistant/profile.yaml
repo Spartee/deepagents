@@ -29,7 +29,12 @@ defaults:
   # An assistant task can legitimately touch calendar + mail + chat at once, so
   # the window has to hold more than one toolkit's worth of schemas.
   max_promoted: 12
-  select_limit: 4
+  # This is how many tools the model is shown, not how deep the Engine searches.
+  # EngineProvider over-fetches to a floor and trims, because a small top_k
+  # changes the Engine's ranking rather than shortening it — see
+  # MIN_SELECT_TOP_K. Before that fix, select_limit 4 lost GoogleSearch_Search
+  # entirely and the assistant told the user web search did not exist.
+  select_limit: 5
 
 templates:
   promotion_result: |-

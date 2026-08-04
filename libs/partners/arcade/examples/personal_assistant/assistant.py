@@ -31,7 +31,7 @@ import re
 import shutil
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -210,6 +210,12 @@ MAX_VALUE = 58
 CONTEXT_LIMIT = 200_000
 """Sonnet's context. The whole-catalog comparison has to fit inside it, and does not."""
 
+COUNT_MODEL = "claude-sonnet-4-5-20250929"
+"""Model used only for counting tokens. No inference runs against it."""
+
+DEFAULT_API_BASE = "https://api.anthropic.com"
+"""Fallback when ANTHROPIC_BASE_URL is unset or empty."""
+
 
 def _text_of(message: AIMessage) -> str:
     """Flatten assistant content, dropping thinking blocks."""
@@ -253,7 +259,7 @@ def _fmt_args(args: dict[str, Any]) -> str:
     return _dim("  ".join(f"{k}={_short(v)}" for k, v in args.items()))
 
 
-def _tool_colour(name: str, meta: set[str]) -> str:
+def _tool_colour(name: str, meta: dict[str, str]) -> str:
     """Discovery tools and discovered tools should not look alike."""
     return _cyan(name) if name in meta else _green(name)
 
@@ -287,7 +293,7 @@ def _render_markdown(text: str) -> None:
         print(f"  {line}" if line else "")
 
 
-def _show_new_messages(messages: list[Any], seen: int, meta: set[str]) -> int:
+def _show_new_messages(messages: list[Any], seen: int, meta: dict[str, str]) -> int:
     """Print messages added since `seen`, and return the new count."""
     for message in messages[seen:]:
         if isinstance(message, AIMessage):
@@ -349,22 +355,30 @@ def _promoted_names(content: str) -> list[str]:
     ]
 
 
-def _show_tool_result(message: ToolMessage, meta: set[str]) -> None:
-    """Summarise a tool result in one line."""
+def _show_tool_result(message: ToolMessage, meta: dict[str, str]) -> None:
+    """Summarise a tool result in one line.
+
+    Select and search both answer with a bulleted list of tool names, but only
+    select makes them callable. Keying off the *role* rather than "is this a
+    meta-tool" keeps the display honest — it was reporting "10 now callable"
+    for a browse that promoted nothing.
+    """
     name = str(message.name or "")
     content = str(message.content)
     if message.status == "error":
         head = " ".join(content.split()).split(". ")[0][:96]
         print(f"  {_red(CROSS)} {_dim(name)} {_red(head)}")
         return
-    if name in meta:
-        promoted = _promoted_names(content)
-        if promoted:
-            shown = ", ".join(promoted[:3])
-            extra = f" +{len(promoted) - 3}" if len(promoted) > 3 else ""  # noqa: PLR2004
-            print(
-                f"  {_green(TICK)} {len(promoted)} now callable  {_dim(shown + extra)}"
-            )
+    role = meta.get(name)
+    if role in {"select", "search", "schema"}:
+        names = _promoted_names(content)
+        if names:
+            shown = ", ".join(names[:3])
+            extra = f" +{len(names) - 3}" if len(names) > 3 else ""  # noqa: PLR2004
+            browsing = role == "search"
+            verb = "found, not callable yet" if browsing else "now callable"
+            tick = _dim(TICK) if browsing else _green(TICK)
+            print(f"  {tick} {len(names)} {verb}  {_dim(shown + extra)}")
             return
     print(f"  {_green(TICK)} {_dim(name)}  {_dim(_summarise(content))}")
 
@@ -438,56 +452,120 @@ def _load_snapshot() -> dict[str, Any] | None:
         return None
 
 
-def _show_savings(promoted: int, snap: dict[str, Any] | None) -> None:
-    """Report what the advertised tool surface costs against the whole catalog.
+_TOKEN_CACHE: dict[tuple[str, ...], int] = {}
+"""Counted advertised-tool tokens, keyed by the exact set advertised."""
 
-    The comparison is worth stating precisely, because the obvious phrasing is
-    wrong. Binding the whole catalog is not merely expensive — at the measured
-    cost per definition it exceeds the model's context, so it cannot run at all.
-    The saving is therefore against a hypothetical, and the line says so rather
-    than implying somebody could have shipped the alternative.
 
-    Figures come from scripts/measure_token_cost.py, so they are measured rather
-    than estimated; only the arithmetic happens here.
+def _count_tool_tokens(defs: list[dict[str, Any]]) -> int | None:
+    """Count what these tool definitions actually cost, via the token counter.
+
+    `messages.count_tokens` is exact for Claude and runs no inference, so this is
+    a measurement rather than an estimate. Cached by the advertised set, since a
+    turn that discovers nothing new must not pay for a second identical count.
     """
-    if not snap or not promoted:
-        # A turn that discovered nothing has nothing to report about discovery.
-        # The arithmetic still works, but "saved 1,043x" on a conversational
-        # reply is noise dressed as a result.
+    if not defs:
+        return 0
+    key = tuple(sorted(d["name"] for d in defs))
+    if key in _TOKEN_CACHE:
+        return _TOKEN_CACHE[key]
+    try:
+        from anthropic import Anthropic
+
+        client = Anthropic(
+            api_key=os.environ["ANTHROPIC_API_KEY"],
+            # Pass this explicitly. The SDK reads ANTHROPIC_BASE_URL itself, and
+            # an empty value — easy to produce with `ANTHROPIC_BASE_URL= cmd` to
+            # bypass a proxy — becomes an empty base URL and every call fails.
+            base_url=os.environ.get("ANTHROPIC_BASE_URL") or DEFAULT_API_BASE,
+        )
+        msgs = [{"role": "user", "content": "x"}]
+        floor = client.messages.count_tokens(model=COUNT_MODEL, messages=msgs)
+        full = client.messages.count_tokens(
+            model=COUNT_MODEL, messages=msgs, tools=defs
+        )
+    except Exception as exc:  # noqa: BLE001 - a cost readout must not break a turn
+        # Say why. A figure that silently disappears is worse than no figure:
+        # this exact path vanished for a whole session behind a bare `return`.
+        print(_dim(f"    (token count unavailable: {type(exc).__name__})"))
+        return None
+    _TOKEN_CACHE[key] = full.input_tokens - floor.input_tokens
+    return _TOKEN_CACHE[key]
+
+
+def _advertised_defs(
+    state: dict[str, Any], meta_defs: list[dict[str, Any]], window: int
+) -> list[dict[str, Any]]:
+    """The exact tool definitions this turn put in front of the model.
+
+    `window` mirrors the middleware's promotion budget: state accumulates the
+    whole catalog, but only the tail of `arcade_promoted` is advertised.
+    """
+    catalog = state.get("arcade_catalog") or {}
+    promoted = (state.get("arcade_promoted") or [])[-window:]
+    out = list(meta_defs)
+    for name in promoted:
+        entry = catalog.get(name)
+        if not entry:
+            continue
+        out.append(
+            {
+                "name": str(entry.get("name") or name),
+                "description": str(entry.get("description") or ""),
+                "input_schema": entry.get("input_schema")
+                or {"type": "object", "properties": {}},
+            }
+        )
+    return out
+
+
+def _show_savings(
+    state: dict[str, Any],
+    meta_defs: list[dict[str, Any]],
+    snap: dict[str, Any] | None,
+    window: int,
+) -> None:
+    """Report what this turn's tool surface cost against the whole catalog.
+
+    The advertised side is counted, not estimated: the definitions below are the
+    ones the middleware actually advertised. Only the whole-catalog side is an
+    extrapolation, from the per-tool mean the measurement script sampled, and it
+    is labelled as one.
+
+    The comparison needs its caveat attached. Binding the whole catalog is not
+    merely expensive — at the measured cost per definition it exceeds the
+    model's context, so it cannot run. The saving is against a hypothetical.
+    """
+    if not snap:
         return
     per_tool = float(snap.get("tokens_per_tool") or 0)
-    catalog = int(snap.get("catalog_size") or 0)
-    capped = bool(snap.get("catalog_capped"))
-    if not per_tool or not catalog:
+    catalog_size = int(snap.get("catalog_size") or 0)
+    if not per_tool or not catalog_size:
         return
 
-    fixed = int(snap.get("meta_tools") or 0) + int(snap.get("discovery_prompt") or 0)
-    per_promoted = float(snap.get("tokens_per_promoted_tool") or 0) or (
-        float(snap.get("promoted_sample") or 0)
-        / max(1, int(snap.get("promoted_count") or 1))
-    )
-    sent = int(fixed + promoted * per_promoted)
-    whole = int(catalog * per_tool)
+    defs = _advertised_defs(state, meta_defs, window)
+    sent = _count_tool_tokens(defs)
+    if sent is None:
+        return
+    discovered = len(defs) - len(meta_defs)
+    whole = int(catalog_size * per_tool)
     saved = whole - sent
     ratio = whole / sent if sent else 0
-    plus = "+" if capped else ""
+    plus = "+" if snap.get("catalog_capped") else ""
 
-    # Lead with the number, at full brightness. The detail and the caveat are
-    # supporting evidence and stay dim.
     print(
         f"  {_bold('saved')} {_green(_bold(format(saved, ',')))} "
         f"{_bold('tool tokens this call')}  {_dim(f'({ratio:,.0f}x fewer)')}"
     )
     print(
         _dim(
-            f"    {sent:,} advertised  vs  {whole:,}{plus} for the whole catalog"
-            f" of {catalog:,}{plus} tools"
+            f"    {sent:,} counted for {len(defs)} advertised tools "
+            f"({len(meta_defs)} discovery + {discovered} promoted)"
         )
     )
     print(
         _dim(
-            f"    the whole catalog needs {whole // 1000:,}k tokens; the context"
-            f" holds {CONTEXT_LIMIT // 1000}k, so it was never bindable"
+            f"    vs ~{whole:,}{plus} for all {catalog_size:,}{plus} tools, which"
+            f" exceeds the {CONTEXT_LIMIT:,} context and so was never bindable"
         )
     )
 
@@ -517,8 +595,10 @@ class Session:
 
     agent: Any
     config: dict[str, Any]
-    meta: set[str]
+    meta: dict[str, str]
     snapshot: dict[str, Any] | None = None
+    meta_defs: list[dict[str, Any]] = field(default_factory=list)
+    window: int = 16
     printed: int = 0
     known: int = 0
     turns: int = 0
@@ -534,7 +614,7 @@ class Session:
             resume = _handle_interrupts(result)
             if resume is None:
                 self.known = _show_catalog(result, self.known)
-                _show_savings(len(result.get("arcade_promoted") or []), self.snapshot)
+                _show_savings(result, self.meta_defs, self.snapshot, self.window)
                 print(_dim(f"  {time.monotonic() - started:.1f}s"))
                 return
             # A map, not a bare value: several tools can be waiting at once.
@@ -571,7 +651,7 @@ def _turn_header(number: int, prompt: str | None = None) -> None:
     print()
 
 
-def _banner(meta: set[str]) -> None:
+def _banner(meta: dict[str, str]) -> None:
     """Greet, and be explicit that the tool surface starts almost empty."""
     print()
     print(f"  {_bold('Personal assistant')}")
@@ -613,7 +693,16 @@ def main() -> int:
     session = Session(
         agent=build_agent(),
         config={"configurable": {"thread_id": THREAD_ID}},
-        meta={profile.name_of(role) for role in TOOL_ROLES},
+        meta={profile.name_of(role): role for role in TOOL_ROLES},
+        meta_defs=[
+            {
+                "name": profile.tool(role).name,
+                "description": profile.tool(role).description,
+                "input_schema": profile.tool(role).input_schema,
+            }
+            for role in TOOL_ROLES
+        ],
+        window=profile.defaults.max_promoted,
         snapshot=_load_snapshot(),
     )
 

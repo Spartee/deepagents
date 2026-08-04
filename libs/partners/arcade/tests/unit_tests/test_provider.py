@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from deepagents_arcade import EngineProvider, SelectedTool, StaticProvider
+from deepagents_arcade.provider import MIN_SELECT_TOP_K
 from tests.unit_tests.catalog import ALL_TOOLS, SLACK_SEND
 from tests.unit_tests.test_schema import SELECT_PAYLOAD
 
@@ -71,7 +72,10 @@ class TestEngineProviderDiscovery:
         assert path == "/v1/tools/select"
         assert body == {
             "tasks": ["post a status update"],
-            "top_k": 3,
+            # Not 3: a small top_k degrades the Engine's ranking rather than
+            # shortening it, so select over-fetches and trims. See
+            # TestSelectOverFetches.
+            "top_k": MIN_SELECT_TOP_K,
             "user_id": "sam@arcade.dev",
             "gateway_id": "gw-1",
         }
@@ -450,3 +454,80 @@ class TestAuthorizationWithoutAUrl:
 
         assert result.auth_required is False
         assert tools.authorize_calls == []
+
+
+class TestSelectOverFetches:
+    """`top_k` changes the Engine's ranking, so a small limit must not be sent.
+
+    Measured against a live staging Engine: "search the web for reputable house
+    cleaning services in San Francisco near Rincon Hill that can be scheduled by
+    tomorrow" puts GoogleSearch_Search at rank 1 with top_k=10 and omits it
+    entirely with top_k=4, returning CRM search tools instead. It is not a
+    prefix — the whole ordering differs. The same held for unrelated tasks: at
+    top_k=3 a Slack request returned SlackApi_SendSlackMessage where top_k=10
+    preferred Slack_SendMessage.
+
+    The consequence in a real session was the assistant telling the user it had
+    no web search tool while GoogleSearch_Search sat in the catalog.
+    """
+
+    def _payload(self, count: int) -> dict[str, Any]:
+        return {
+            "query_id": "q",
+            "results": [
+                {
+                    "task": "t",
+                    "suggestions": [
+                        {"tool_name": f"Kit.Tool{i}", "description": "d"}
+                        for i in range(count)
+                    ],
+                }
+            ],
+        }
+
+    def test_requests_the_floor_even_when_asked_for_fewer(self) -> None:
+        client = _StubClient(post_response=self._payload(10))
+        provider = EngineProvider(client=client)
+
+        provider.select(["anything"], limit=3)
+
+        _, body = client.posts[0]
+        assert body["top_k"] == MIN_SELECT_TOP_K
+
+    def test_a_larger_request_is_passed_through(self) -> None:
+        client = _StubClient(post_response=self._payload(40))
+        provider = EngineProvider(client=client)
+
+        provider.select(["anything"], limit=25)
+
+        assert client.posts[0][1]["top_k"] == 25
+
+    def test_the_caller_still_gets_only_what_it_asked_for(self) -> None:
+        client = _StubClient(post_response=self._payload(10))
+
+        tools = EngineProvider(client=client).select(["anything"], limit=3)
+
+        assert len(tools) == 3
+
+    def test_trimming_keeps_the_best_ranked_not_the_tail(self) -> None:
+        """The point of over-fetching: the top of a good ranking survives."""
+        client = _StubClient(post_response=self._payload(10))
+
+        tools = EngineProvider(client=client).select(["anything"], limit=2)
+
+        assert [t.name for t in tools] == ["Kit_Tool0", "Kit_Tool1"]
+
+    def test_the_cap_scales_with_the_number_of_tasks(self) -> None:
+        client = _StubClient(post_response=self._payload(30))
+
+        tools = EngineProvider(client=client).select(["a", "b", "c"], limit=4)
+
+        assert len(tools) == 12
+
+    def test_search_is_left_alone(self) -> None:
+        """Only select showed the ranking sensitivity; search is a plain cutoff."""
+        client = _StubClient(post_response={"results": []})
+
+        EngineProvider(client=client).search("q", limit=3)
+
+        assert client.posts[0][1]["top_k"] == 3

@@ -40,6 +40,21 @@ The Engine signals this as a bare `403 tool_authorization_required` carrying no
 sign-in URL, so recognizing it is only half the job — see `_authorize`.
 """
 
+MIN_SELECT_TOP_K = 10
+"""Floor for the `top_k` sent to the Engine, regardless of how many we return.
+
+`top_k` is not a cutoff — it changes the ranking. Measured against a live
+staging Engine, "search the web for house cleaning services in San Francisco"
+puts `GoogleSearch_Search` at rank 1 with `top_k=10` and omits it entirely with
+`top_k=4`, returning CRM search tools instead. The same holds for unrelated
+tasks: at `top_k=3` a Slack request returns `SlackApi_SendSlackMessage` where
+`top_k=10` correctly prefers `Slack_SendMessage`.
+
+So a caller asking for few tools must not ask the Engine for few candidates.
+Over-fetch to this floor and trim locally: the model still sees a small set, but
+it is the top of a well-ranked list rather than the whole of a badly ranked one.
+"""
+
 DEFAULT_SELECT_LIMIT = 5
 DEFAULT_SEARCH_LIMIT = 10
 
@@ -223,14 +238,21 @@ class EngineProvider:
         Returns:
             Selected tools in rank order.
         """
-        body: dict[str, Any] = {"tasks": list(tasks), "top_k": limit}
+        task_list = list(tasks)
+        # Ask for at least MIN_SELECT_TOP_K, then trim. See that constant: a
+        # small top_k degrades the ranking rather than merely shortening it.
+        body: dict[str, Any] = {
+            "tasks": task_list,
+            "top_k": max(limit, MIN_SELECT_TOP_K),
+        }
         effective_user = user_id or self._user_id
         if effective_user:
             body["user_id"] = effective_user
         if self._gateway_id:
             body["gateway_id"] = self._gateway_id
         tools, _ = parse_tools(self._post("/v1/tools/select", body))
-        return tools
+        # The caller asked for `limit` per task, so the cap scales with tasks.
+        return tools[: max(1, limit) * max(1, len(task_list))]
 
     def search(
         self,
