@@ -1,0 +1,12 @@
+{
+  "tokens_per_tool": 302.34999999999997,
+  "tokens_per_tool_low": 215.92,
+  "tokens_per_tool_high": 381.64,
+  "catalog_size": 5000,
+  "meta_tools": 1101,
+  "discovery_prompt": 349,
+  "promoted_sample": 3555,
+  "promoted_count": 5,
+  "digest": 311,
+  "catalog_capped": true
+}

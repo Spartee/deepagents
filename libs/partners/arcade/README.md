@@ -292,4 +292,8 @@ ARCADE_API_KEY=... make integration_test
 
 # How often does promotion invalidate the cacheable prompt prefix?
 uv run python scripts/measure_prefix_stability.py
+
+# What promotion costs, in billed-equivalent tokens, against a real catalog.
+uv run python scripts/measure_token_cost.py --refresh
+uv run python scripts/measure_token_cost.py --calls 20 --selections 3
 ```
