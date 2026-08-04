@@ -36,6 +36,12 @@ Repository = "https://github.com/langchain-ai/deepagents"
 Documentation = "https://github.com/langchain-ai/deepagents/tree/main/libs/partners/arcade"
 
 [dependency-groups]
+# Only examples/personal_assistant needs this, for terminal markdown. The
+# example degrades to a plain renderer when it is absent, so the group is
+# optional rather than required to run anything.
+examples = [
+    "rich>=13.0.0",
+]
 test = [
     "pytest>=9.1.1,<10.0.0",
     "pytest-cov",

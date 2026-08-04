@@ -16,44 +16,65 @@ staging-only, so `ARCADE_BASE_URL` matters.
 ## What a real run looks like
 
 ```
-  Personal assistant
-  4 discovery tools loaded  ·  no account access yet
-  ask for something and it finds what it needs  ·  ctrl-c to quit
+  you > find the slack posting tool, don't run it, list its required params
 
-  you > what's on my calendar tomorrow?
+  → arcade_select_tools  tasks=[Post a message to a Slack channel]
+  ✓ 4 now callable  Slack_SendMessage, SlackApi_SendSlackMessage +2
 
-  → arcade_select_tools  tasks=[View Sam's calendar events for Wednesday 05 Aug…]
-  ✓ 4 now callable  GoogleCalendar_ListEvents, OutlookCalendar_SearchEvents +2
-  → GoogleCalendar_ListEvents  min_end_datetime=2026-08-05T00:00:00
-  → MicrosoftOutlookCalendar_ListEventsInTimeRange  start_date_time=2026-08-05T…
-  ✓ GoogleCalendar_ListEvents  {events: [3 items], nextPageToken: 'abc'}
+  Slack_SendMessage
 
-  ⚑ MicrosoftOutlookCalendar needs connecting
-    https://login.microsoftonline.com/common/oauth2/v2.0/authorize?…
-    press enter when authorized  ·  ctrl-c to skip
+   • message (the content of the message to send)
+   • Also requires exactly one of: channel_name, conversation_id, or a
+     combination of user_ids/usernames/emails to identify the destination
 
-  Three things tomorrow: …
+  Sends a message to a Slack channel, DM, or multi-person conversation.
 
-  4 tools discovered  ·  GoogleCalendar 1  MicrosoftOutlookCalendar 2  OutlookCalendar 1
-  13.6s
+  4 tools discovered  ·  Slack 1  SlackApi 3
+  tool tokens ~4,294 sent  ·  1,511,749+ for all 5,000+ tools  ·  saved ~1,507,455 (352x)
+  (all 5,000+ would not fit the 200,000 context)
+  9.4s
 ```
 
 Cyan is the fixed discovery surface, green is a tool that only exists because it
-was just selected. That distinction is the whole point of the integration, so the
+was just selected. That distinction is the point of the integration, so the
 output makes it visible at a glance.
 
-Results are summarised **structurally** — `{events: [3 items]}`, not the first
-110 characters of a JSON blob. A calendar day is thousands of characters; truncating
-it shows an opening brace and nothing useful, and spraying somebody's actual mail
-across their terminal is worse. The model's own reply carries the content.
+### Replies render as markdown
 
-Colour is applied only to a real tty, and `NO_COLOR` is honoured, so piping to a
-file or a log gives clean text.
+Replies come back as markdown — bold, inline code, bullet lists, sometimes a
+table — and printing the source is the difference between a readable answer and a
+wall of asterisks. `rich` handles it when the `examples` dependency group is
+installed:
 
-Asked instead what it would need for a morning brief, it read the skill, folded
-three related needs into **one** discovery call because the skill told it to, and
-spotted the Google/Microsoft ambiguity on its own. None of those tool names appear
-anywhere in this example's code.
+```bash
+uv sync --group examples
+```
+
+Without it the example falls back to a small renderer covering the constructs a
+reply actually uses, so nothing is required to run it.
+
+### Tool results are summarised structurally
+
+`{events: [3 items], nextPageToken: 'abc'}`, not the first 110 characters of a
+JSON blob. A calendar day is thousands of characters; truncating shows an opening
+brace and nothing useful, and spraying somebody's actual mail across their
+terminal is worse. The model's own reply carries the content.
+
+### The savings line
+
+Figures come from `scripts/measure_token_cost.py`, so they are measured rather
+than estimated — only the arithmetic happens in the example.
+
+The second line matters as much as the first. Binding the whole catalog is not
+merely expensive: at 302 tokens per definition it exceeds the model's context, so
+it cannot run at all. The "352x saving" is therefore against a hypothetical, and
+the output says so rather than implying anyone could have shipped the
+alternative. For a comparison against a baseline that *can* run — a curated
+subset — see `scripts/measure_token_cost.py --curated 100`, which also shows the
+cases where selection **loses**.
+
+Colour applies only to a real tty and honours `NO_COLOR`, so piping to a file or
+a log gives clean text.
 
 ## The pieces
 

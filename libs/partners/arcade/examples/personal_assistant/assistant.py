@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -184,6 +185,19 @@ def _yellow(t: str) -> str:
     return _c("33", t)
 
 
+try:
+    from rich.console import Console
+    from rich.markdown import Markdown
+
+    _CONSOLE: Any = Console(highlight=False, soft_wrap=False)
+except ImportError:  # pragma: no cover - optional, see the examples group
+    _CONSOLE = None
+
+_MD_BOLD = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
+_MD_ITALIC = re.compile(r"(?<!\*)\*([^*\n]+?)\*(?!\*)")
+_MD_CODE = re.compile(r"`([^`\n]+?)`")
+_MD_HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+
 ARROW = "→"
 TICK = "✓"
 CROSS = "✗"
@@ -191,6 +205,9 @@ FLAG = "⚑"
 BULLET = "·"
 MAX_VALUE = 58
 """Longest argument value shown before eliding. Keeps one call to one line."""
+
+CONTEXT_LIMIT = 200_000
+"""Sonnet's context. The whole-catalog comparison has to fit inside it, and does not."""
 
 
 def _text_of(message: AIMessage) -> str:
@@ -240,13 +257,44 @@ def _tool_colour(name: str, meta: set[str]) -> str:
     return _cyan(name) if name in meta else _green(name)
 
 
+def _render_markdown(text: str) -> None:
+    """Print the assistant's reply as rendered markdown.
+
+    Replies come back as markdown — bold, inline code, bullet lists, the
+    occasional table — and printing the source is the difference between a
+    readable answer and a wall of asterisks. `rich` does it properly when the
+    `examples` dependency group is installed; the fallback below covers the
+    constructs a reply actually uses so the example never depends on it.
+    """
+    if _CONSOLE is not None:
+        _CONSOLE.print(Markdown(text))
+        return
+    for raw in text.splitlines():
+        line = raw
+        heading = _MD_HEADING.match(line)
+        if heading:
+            print(f"  {_bold(heading.group(2))}")
+            continue
+        line = _MD_CODE.sub(lambda m: _cyan(m.group(1)), line)
+        line = _MD_BOLD.sub(lambda m: _bold(m.group(1)), line)
+        line = _MD_ITALIC.sub(lambda m: _c("3", m.group(1)), line)
+        stripped = line.lstrip()
+        if stripped.startswith(("- ", "* ")):
+            indent = len(line) - len(stripped)
+            print(f"  {' ' * indent}{_dim(BULLET)} {stripped[2:]}")
+            continue
+        print(f"  {line}" if line else "")
+
+
 def _show_new_messages(messages: list[Any], seen: int, meta: set[str]) -> int:
     """Print messages added since `seen`, and return the new count."""
     for message in messages[seen:]:
         if isinstance(message, AIMessage):
             text = _text_of(message).strip()
             if text:
-                print(f"\n{text}\n")
+                print()
+                _render_markdown(text)
+                print()
             for call in message.tool_calls:
                 name = _tool_colour(call["name"], meta)
                 print(f"  {_dim(ARROW)} {name} {_fmt_args(call.get('args') or {})}")
@@ -375,6 +423,62 @@ def _handle_interrupts(result: dict[str, Any]) -> dict[str, str] | None:
     return {item.id: "authorized" for item in pending}
 
 
+SNAPSHOT = HERE.parents[1] / "scripts" / "token_cost_snapshot.json"
+"""Measured token costs, written by scripts/measure_token_cost.py."""
+
+
+def _load_snapshot() -> dict[str, Any] | None:
+    """Read the measured token costs, if the snapshot has been generated."""
+    if not SNAPSHOT.is_file():
+        return None
+    try:
+        return json.loads(SNAPSHOT.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _show_savings(promoted: int, snap: dict[str, Any] | None) -> None:
+    """Report what the advertised tool surface costs against the whole catalog.
+
+    The comparison is worth stating precisely, because the obvious phrasing is
+    wrong. Binding the whole catalog is not merely expensive — at the measured
+    cost per definition it exceeds the model's context, so it cannot run at all.
+    The saving is therefore against a hypothetical, and the line says so rather
+    than implying somebody could have shipped the alternative.
+
+    Figures come from scripts/measure_token_cost.py, so they are measured rather
+    than estimated; only the arithmetic happens here.
+    """
+    if not snap:
+        return
+    per_tool = float(snap.get("tokens_per_tool") or 0)
+    catalog = int(snap.get("catalog_size") or 0)
+    capped = bool(snap.get("catalog_capped"))
+    if not per_tool or not catalog:
+        return
+
+    fixed = int(snap.get("meta_tools") or 0) + int(snap.get("discovery_prompt") or 0)
+    per_promoted = float(snap.get("tokens_per_promoted_tool") or 0) or (
+        float(snap.get("promoted_sample") or 0)
+        / max(1, int(snap.get("promoted_count") or 1))
+    )
+    sent = int(fixed + promoted * per_promoted)
+    whole = int(catalog * per_tool)
+    saved = whole - sent
+    ratio = whole / sent if sent else 0
+    plus = "+" if capped else ""
+
+    print(
+        _dim(
+            f"  tool tokens ~{sent:,} sent  {BULLET}  {whole:,}{plus} for all "
+            f"{catalog:,}{plus} tools  {BULLET}  saved ~{saved:,} ({ratio:,.0f}x)"
+        )
+    )
+    print(
+        _dim(f"  (all {catalog:,}{plus} would not fit the {CONTEXT_LIMIT:,} context)")
+    )
+
+
 def _show_catalog(result: dict[str, Any], previous: int) -> int:
     """Report the catalog as a count by toolkit, and only when it grew."""
     catalog = result.get("arcade_catalog") or {}
@@ -401,6 +505,7 @@ class Session:
     agent: Any
     config: dict[str, Any]
     meta: set[str]
+    snapshot: dict[str, Any] | None = None
     printed: int = 0
     known: int = 0
 
@@ -415,6 +520,7 @@ class Session:
             resume = _handle_interrupts(result)
             if resume is None:
                 self.known = _show_catalog(result, self.known)
+                _show_savings(len(result.get("arcade_promoted") or []), self.snapshot)
                 print(_dim(f"  {time.monotonic() - started:.1f}s"))
                 return
             # A map, not a bare value: several tools can be waiting at once.
@@ -468,6 +574,7 @@ def main() -> int:
         agent=build_agent(),
         config={"configurable": {"thread_id": THREAD_ID}},
         meta={profile.name_of(role) for role in TOOL_ROLES},
+        snapshot=_load_snapshot(),
     )
 
     one_shot = " ".join(sys.argv[1:]).strip()

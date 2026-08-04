@@ -472,6 +472,9 @@ dependencies = [
 ]
 
 [package.dev-dependencies]
+examples = [
+    { name = "rich" },
+]
 test = [
     { name = "langchain-tests" },
     { name = "pytest" },
@@ -492,6 +495,7 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
+examples = [{ name = "rich", specifier = ">=13.0.0" }]
 test = [
     { name = "langchain-tests", specifier = ">=1.1.9" },
     { name = "pytest", specifier = ">=9.1.1,<10.0.0" },
