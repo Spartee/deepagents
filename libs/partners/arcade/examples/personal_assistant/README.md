@@ -15,34 +15,51 @@ staging-only, so `ARCADE_BASE_URL` matters.
 
 ## What a real run looks like
 
-Asked what it would need for a morning brief:
-
 ```
-· read_file {'file_path': '/skills/daily-brief/SKILL.md'}
-· arcade_select_tools {'tasks': ['list my calendar events for today',
-    'search my unread email from the last day',
-    'read recent messages in a slack channel']}
+  Personal assistant
+  4 discovery tools loaded  ·  no account access yet
+  ask for something and it finds what it needs  ·  ctrl-c to quit
 
-Here's what got selected (nothing executed):
+  you > what's on my calendar tomorrow?
 
-Calendar  GoogleCalendar_ListEvents, MicrosoftOutlookCalendar_ListEventsInTimeRange, …
-Mail      Gmail_ListEmailsByHeader, OutlookMail_SearchEmails, …
-Slack     Slack_GetMessages, SlackApi_SearchSlackMessages, …
+  → arcade_select_tools  tasks=[View Sam's calendar events for Wednesday 05 Aug…]
+  ✓ 4 now callable  GoogleCalendar_ListEvents, OutlookCalendar_SearchEvents +2
+  → GoogleCalendar_ListEvents  min_end_datetime=2026-08-05T00:00:00
+  → MicrosoftOutlookCalendar_ListEventsInTimeRange  start_date_time=2026-08-05T…
+  ✓ GoogleCalendar_ListEvents  {events: [3 items], nextPageToken: 'abc'}
 
-There's overlap across Google/Microsoft variants since I don't yet know which
-stack you're actually on — say the word and I'll run the brief.
+  ⚑ MicrosoftOutlookCalendar needs connecting
+    https://login.microsoftonline.com/common/oauth2/v2.0/authorize?…
+    press enter when authorized  ·  ctrl-c to skip
+
+  Three things tomorrow: …
+
+  4 tools discovered  ·  GoogleCalendar 1  MicrosoftOutlookCalendar 2  OutlookCalendar 1
+  13.6s
 ```
 
-Worth noticing: it read the skill, folded three related needs into **one**
-discovery call because the skill told it to, and spotted the Google/Microsoft
-ambiguity on its own. None of those twelve tool names appear anywhere in this
-example's code.
+Cyan is the fixed discovery surface, green is a tool that only exists because it
+was just selected. That distinction is the whole point of the integration, so the
+output makes it visible at a glance.
+
+Results are summarised **structurally** — `{events: [3 items]}`, not the first
+110 characters of a JSON blob. A calendar day is thousands of characters; truncating
+it shows an opening brace and nothing useful, and spraying somebody's actual mail
+across their terminal is worse. The model's own reply carries the content.
+
+Colour is applied only to a real tty, and `NO_COLOR` is honoured, so piping to a
+file or a log gives clean text.
+
+Asked instead what it would need for a morning brief, it read the skill, folded
+three related needs into **one** discovery call because the skill told it to, and
+spotted the Google/Microsoft ambiguity on its own. None of those tool names appear
+anywhere in this example's code.
 
 ## The pieces
 
 | File | Role |
 |---|---|
-| `assistant.py` | Agent assembly plus a REPL that owns the sign-in pause |
+| `assistant.py` | Agent assembly, a `Session` REPL, and the sign-in pause |
 | `profile.yaml` | Discovery-profile overlay — tone and budget, no renames |
 | `workspace/AGENTS.md` | Standing memory: who you are, how you want things done |
 | `workspace/skills/daily-brief/SKILL.md` | A procedure that names no tools |

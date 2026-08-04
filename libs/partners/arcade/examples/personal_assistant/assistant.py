@@ -25,8 +25,11 @@ libs/partners/arcade/.env (see .env.example) — this script loads it.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -39,6 +42,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from deepagents_arcade import (
+    TOOL_ROLES,
     ArcadeMiddleware,
     EngineProvider,
     load_profile,
@@ -140,11 +144,53 @@ def build_agent() -> Any:
 
 # ---------------------------------------------------------------------------
 # Rendering
+#
+# Terminal output is the whole interface here, so it gets the same care as the
+# agent. Three things it has to make legible: which tools are the fixed
+# discovery surface versus ones just promoted, what a call was actually given
+# without dumping a raw dict, and where one turn ends and the next begins.
 # ---------------------------------------------------------------------------
 
-DIM = "\033[2m"
-BOLD = "\033[1m"
-RESET = "\033[0m"
+_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+"""Colour only a real terminal. Piped output stays clean for logs and docs."""
+
+
+def _c(code: str, text: str) -> str:
+    """Wrap `text` in an ANSI code, or return it bare when colour is off."""
+    return f"\033[{code}m{text}\033[0m" if _COLOR else text
+
+
+def _dim(t: str) -> str:
+    return _c("2", t)
+
+
+def _bold(t: str) -> str:
+    return _c("1", t)
+
+
+def _cyan(t: str) -> str:
+    return _c("36", t)
+
+
+def _green(t: str) -> str:
+    return _c("32", t)
+
+
+def _red(t: str) -> str:
+    return _c("31", t)
+
+
+def _yellow(t: str) -> str:
+    return _c("33", t)
+
+
+ARROW = "→"
+TICK = "✓"
+CROSS = "✗"
+FLAG = "⚑"
+BULLET = "·"
+MAX_VALUE = 58
+"""Longest argument value shown before eliding. Keeps one call to one line."""
 
 
 def _text_of(message: AIMessage) -> str:
@@ -162,7 +208,39 @@ def _text_of(message: AIMessage) -> str:
     return ""
 
 
-def _show_new_messages(messages: list[Any], seen: int) -> int:
+def _short(value: Any) -> str:
+    """Render one argument value on a single line."""
+    if isinstance(value, str):
+        text = " ".join(value.split())
+    elif isinstance(value, list):
+        inner = ", ".join(_short(v) for v in value[:2])
+        text = f"[{inner}{', …' if len(value) > 2 else ''}]"  # noqa: PLR2004
+    elif isinstance(value, dict):
+        text = (
+            "{"
+            + ", ".join(f"{k}: {_short(v)}" for k, v in list(value.items())[:2])
+            + "}"
+        )
+    else:
+        text = str(value)
+    if len(text) > MAX_VALUE:
+        text = text[: MAX_VALUE - 1].rstrip() + "…"
+    return text
+
+
+def _fmt_args(args: dict[str, Any]) -> str:
+    """Render tool arguments readably rather than as a dict repr."""
+    if not args:
+        return ""
+    return _dim("  ".join(f"{k}={_short(v)}" for k, v in args.items()))
+
+
+def _tool_colour(name: str, meta: set[str]) -> str:
+    """Discovery tools and discovered tools should not look alike."""
+    return _cyan(name) if name in meta else _green(name)
+
+
+def _show_new_messages(messages: list[Any], seen: int, meta: set[str]) -> int:
     """Print messages added since `seen`, and return the new count."""
     for message in messages[seen:]:
         if isinstance(message, AIMessage):
@@ -170,15 +248,76 @@ def _show_new_messages(messages: list[Any], seen: int) -> int:
             if text:
                 print(f"\n{text}\n")
             for call in message.tool_calls:
-                args = str(call["args"])
-                if len(args) > 120:  # noqa: PLR2004
-                    args = args[:120] + "…"
-                print(f"{DIM}  · {call['name']} {args}{RESET}")
-        elif isinstance(message, ToolMessage) and message.status == "error":
-            body = str(message.content).strip().splitlines()
-            head = body[0] if body else ""
-            print(f"{DIM}  ! {message.name}: {head[:160]}{RESET}")
+                name = _tool_colour(call["name"], meta)
+                print(f"  {_dim(ARROW)} {name} {_fmt_args(call.get('args') or {})}")
+        elif isinstance(message, ToolMessage):
+            _show_tool_result(message, meta)
     return len(messages)
+
+
+def _shape(value: Any, depth: int = 0) -> str:
+    """Describe a result's shape rather than printing it.
+
+    A calendar day or an inbox page is thousands of characters of JSON. Truncated
+    at 110 characters it shows the reader an opening brace and nothing useful,
+    and spraying somebody's actual mail across the terminal is worse. So report
+    structure and let the model's own summary carry the content.
+    """
+    if isinstance(value, dict):
+        if depth > 1:
+            return "{...}"
+        items = list(value.items())[:3]
+        inner = ", ".join(f"{k}: {_shape(v, depth + 1)}" for k, v in items)
+        more = ", ..." if len(value) > 3 else ""  # noqa: PLR2004
+        return "{" + inner + more + "}"
+    if isinstance(value, list):
+        if not value:
+            return "[]"
+        return f"[{len(value)} item{'' if len(value) == 1 else 's'}]"
+    if isinstance(value, str):
+        return f"{len(value)} chars" if len(value) > 40 else repr(value)  # noqa: PLR2004
+    return type(value).__name__
+
+
+def _summarise(content: str) -> str:
+    """One-line summary of a tool result, structural where it can be."""
+    text = content.strip()
+    if text.startswith(("{", "[")):
+        try:
+            return _shape(json.loads(text))
+        except (TypeError, ValueError):
+            pass
+    flat = " ".join(text.split())
+    return flat[:96] + ("..." if len(flat) > 96 else "")  # noqa: PLR2004
+
+
+def _promoted_names(content: str) -> list[str]:
+    """Pull tool names out of a selection digest."""
+    return [
+        line.strip("- ").split("(")[0].split(" \u2014")[0].strip()
+        for line in content.splitlines()
+        if line.startswith("- ")
+    ]
+
+
+def _show_tool_result(message: ToolMessage, meta: set[str]) -> None:
+    """Summarise a tool result in one line."""
+    name = str(message.name or "")
+    content = str(message.content)
+    if message.status == "error":
+        head = " ".join(content.split()).split(". ")[0][:96]
+        print(f"  {_red(CROSS)} {_dim(name)} {_red(head)}")
+        return
+    if name in meta:
+        promoted = _promoted_names(content)
+        if promoted:
+            shown = ", ".join(promoted[:3])
+            extra = f" +{len(promoted) - 3}" if len(promoted) > 3 else ""  # noqa: PLR2004
+            print(
+                f"  {_green(TICK)} {len(promoted)} now callable  {_dim(shown + extra)}"
+            )
+            return
+    print(f"  {_green(TICK)} {_dim(name)}  {_dim(_summarise(content))}")
 
 
 def _auth_interrupts(result: dict[str, Any]) -> tuple[list[Any], int]:
@@ -211,7 +350,7 @@ def _handle_interrupts(result: dict[str, Any]) -> dict[str, str] | None:
     """
     pending, others = _auth_interrupts(result)
     if others:
-        print(f"{DIM}  ({others} non-Arcade interrupt(s) left unhandled){RESET}")
+        print(_dim(f"  {others} non-Arcade interrupt(s) left unhandled"))
     if not pending:
         return None
 
@@ -221,36 +360,84 @@ def _handle_interrupts(result: dict[str, Any]) -> dict[str, str] | None:
     for item in pending:
         by_url.setdefault(str(item.value.get("auth_url") or ""), []).append(item)
 
-    count = len(by_url)
-    subject = "account needs" if count == 1 else "accounts need"
-    print(f"\n{BOLD}{count} {subject} to be connected.{RESET}")
+    print()
     for url, group in by_url.items():
-        toolkits = sorted(
+        names = sorted(
             {str(i.value.get("toolkit") or i.value.get("tool")) for i in group}
         )
-        print(f"  {', '.join(toolkits)}")
-        print(f"    {url}")
+        print(f"  {_yellow(FLAG)} {_bold(', '.join(names))} needs connecting")
+        print(f"    {_cyan(url)}")
     try:
-        input("  Press enter once you've authorized them (or ctrl-c to skip): ")
+        input(_dim(f"    press enter when authorized  {BULLET}  ctrl-c to skip "))
     except (EOFError, KeyboardInterrupt):
         print()
         return None
     return {item.id: "authorized" for item in pending}
 
 
-def _run_turn(agent: Any, payload: Any, config: dict[str, Any], seen: int) -> int:
-    """Run one turn, resuming through as many auth pauses as it takes."""
-    while True:
-        result = agent.invoke(payload, config)
-        seen = _show_new_messages(result.get("messages") or [], seen)
-        resume = _handle_interrupts(result)
-        if resume is None:
-            catalog = sorted(result.get("arcade_catalog") or {})
-            if catalog:
-                print(f"{DIM}  discovered so far: {', '.join(catalog[:8])}{RESET}")
-            return seen
-        # A map, not a bare value: several tools can be waiting at once.
-        payload = Command(resume=resume)
+def _show_catalog(result: dict[str, Any], previous: int) -> int:
+    """Report the catalog as a count by toolkit, and only when it grew."""
+    catalog = result.get("arcade_catalog") or {}
+    if len(catalog) <= previous:
+        return previous
+    toolkits: dict[str, int] = {}
+    for entry in catalog.values():
+        key = str(entry.get("toolkit") or "other")
+        toolkits[key] = toolkits.get(key, 0) + 1
+    summary = "  ".join(f"{name} {count}" for name, count in sorted(toolkits.items()))
+    # One dim run, no nesting: an inner reset would end the dim early.
+    print(_dim(f"\n  {len(catalog)} tools discovered  {BULLET}  {summary}"))
+    return len(catalog)
+
+
+@dataclass
+class Session:
+    """One REPL session: the agent plus what has already been rendered.
+
+    `printed` and `known` exist so a turn only shows what is new — the message
+    list and the catalog both accumulate across a thread.
+    """
+
+    agent: Any
+    config: dict[str, Any]
+    meta: set[str]
+    printed: int = 0
+    known: int = 0
+
+    def turn(self, payload: Any) -> None:
+        """Run one turn, resuming through as many auth pauses as it takes."""
+        started = time.monotonic()
+        while True:
+            result = self.agent.invoke(payload, self.config)
+            self.printed = _show_new_messages(
+                result.get("messages") or [], self.printed, self.meta
+            )
+            resume = _handle_interrupts(result)
+            if resume is None:
+                self.known = _show_catalog(result, self.known)
+                print(_dim(f"  {time.monotonic() - started:.1f}s"))
+                return
+            # A map, not a bare value: several tools can be waiting at once.
+            payload = Command(resume=resume)
+
+    def ask(self, text: str) -> None:
+        """Send one user message."""
+        self.turn({"messages": [HumanMessage(content=text)]})
+
+
+def _banner(meta: set[str]) -> None:
+    """Greet, and be explicit that the tool surface starts almost empty."""
+    print()
+    print(f"  {_bold('Personal assistant')}")
+    print(
+        _dim(f"  {len(meta)} discovery tools loaded  {BULLET}  no account access yet")
+    )
+    print(
+        _dim(
+            f"  ask for something and it finds what it needs  {BULLET}  ctrl-c to quit"
+        )
+    )
+    print()
 
 
 def main() -> int:
@@ -258,35 +445,40 @@ def main() -> int:
     _load_env()
     missing = _require("ARCADE_API_KEY", "ANTHROPIC_API_KEY", "ARCADE_USER_ID")
     if missing:
-        print(f"Missing: {', '.join(missing)}. See .env.example.")
+        print(_red(f"  missing: {', '.join(missing)}") + _dim("  see .env.example"))
         if "ARCADE_USER_ID" in missing:
             print(
-                "  ARCADE_USER_ID is the account tools run as. Discovery works "
-                "without it, but every execute fails with `user_required`."
+                _dim(
+                    "  ARCADE_USER_ID is the account tools run as. Discovery works\n"
+                    "  without it; every execute fails with `user_required`."
+                )
             )
         return 1
     if not os.environ.get("ARCADE_BASE_URL"):
         print(
-            "ARCADE_BASE_URL is not set. Tool select/search are staging-only, so "
-            "a production key will not find them. See .env.example."
+            _yellow("  ARCADE_BASE_URL is not set.")
+            + _dim(
+                " Tool select/search are staging-only, so a\n"
+                "  production key will not find them. See .env.example."
+            )
         )
 
-    agent = build_agent()
-    config = {"configurable": {"thread_id": THREAD_ID}}
-    seen = 0
+    profile = load_profile(yaml.safe_load((HERE / "profile.yaml").read_text()))
+    session = Session(
+        agent=build_agent(),
+        config={"configurable": {"thread_id": THREAD_ID}},
+        meta={profile.name_of(role) for role in TOOL_ROLES},
+    )
 
     one_shot = " ".join(sys.argv[1:]).strip()
     if one_shot:
-        _run_turn(agent, {"messages": [HumanMessage(content=one_shot)]}, config, seen)
+        session.ask(one_shot)
         return 0
 
-    print(
-        f"{BOLD}Assistant ready.{RESET} No account tools loaded yet — ask for "
-        f"something and it will discover them. Ctrl-c to quit.\n"
-    )
+    _banner(session.meta)
     while True:
         try:
-            line = input("you > ").strip()
+            line = input(_bold("  you ") + _dim("> ")).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
@@ -295,11 +487,9 @@ def main() -> int:
         if line in {"exit", "quit"}:
             return 0
         try:
-            seen = _run_turn(
-                agent, {"messages": [HumanMessage(content=line)]}, config, seen
-            )
+            session.ask(line)
         except KeyboardInterrupt:
-            print("\n(interrupted)\n")
+            print(_dim("\n  (interrupted)\n"))
 
 
 if __name__ == "__main__":
