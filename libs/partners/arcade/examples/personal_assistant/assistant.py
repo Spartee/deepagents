@@ -38,7 +38,11 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from deepagents_arcade import ArcadeMiddleware, EngineProvider, load_profile
+from deepagents_arcade import (
+    ArcadeMiddleware,
+    EngineProvider,
+    load_profile,
+)
 from deepagents_arcade.middleware import AUTH_INTERRUPT_TYPE
 
 HERE = Path(__file__).parent
@@ -119,6 +123,10 @@ def build_agent() -> Any:
             ArcadeMiddleware(
                 provider=EngineProvider(),
                 profile=profile,
+                # One person, one process, so identity belongs here. A server
+                # would leave this unset and pass ArcadeContext per request
+                # instead — see deepagents_arcade/identity.py.
+                user_id=os.environ["ARCADE_USER_ID"],
                 # Let this script own the sign-in pause rather than the model.
                 auth_mode="interrupt",
             )

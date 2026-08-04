@@ -298,7 +298,7 @@ class TestMissingUserIdentity:
 
         # Without this the model tries to repair a setup problem in conversation.
         assert "do not retry" in error.lower()
-        assert "not something the user can fix" in error.lower()
+        assert "not something the user can answer" in error.lower()
 
     def test_identity_from_the_environment_is_used(
         self, monkeypatch: pytest.MonkeyPatch

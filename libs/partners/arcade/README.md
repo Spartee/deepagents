@@ -183,6 +183,62 @@ The hub speaks the envelope model, so `HubProvider.execute` sends `query_id`.
 Promotion keeps that out of the model's hands, but the client still carries it,
 so Condex selection logs correlate discovery with execution.
 
+## Identity: who the agent acts as
+
+Arcade authorizes tools **per user**, so nearly every call needs to know whose
+account it is touching. Two shapes of application want opposite things, so
+identity resolves per invocation — highest priority first:
+
+| Source | For |
+|---|---|
+| `runtime.context.arcade_user_id` | A server. Recommended. |
+| `config["configurable"]["arcade_user_id"]` | Hosts already threading a config dict per request. |
+| `ArcadeMiddleware(user_id=...)` | One identity for this agent instance. |
+| `EngineProvider(user_id=...)` or `$ARCADE_USER_ID` | Transport default. |
+
+**One user, one process** — pass it once:
+
+```python
+ArcadeMiddleware(provider=EngineProvider(), user_id="sam@example.com")
+```
+
+**One agent, many users** — construction time is far too early, so pass it per
+request:
+
+```python
+from deepagents_arcade import ArcadeContext
+
+agent = create_deep_agent(
+    middleware=[ArcadeMiddleware(provider=EngineProvider())],
+    context_schema=ArcadeContext,
+)
+
+agent.invoke(payload, context=ArcadeContext(arcade_user_id=request.user.email))
+```
+
+Any object exposing an `arcade_user_id` attribute works, so a host with its own
+context schema doesn't have to adopt `ArcadeContext`:
+
+```python
+@dataclass
+class MyContext:
+    arcade_user_id: str
+    tenant_id: str
+```
+
+Identity scopes **discovery as well as execution** — Arcade filters the catalog
+per user, so `select` and `search` take it too.
+
+When nothing resolves and the provider needs one, the call is refused before it
+is made, with a message written at the model telling it not to ask the user for
+an email and not to retry. `EngineProvider.requires_user_id` is `True`;
+`HubProvider` and `StaticProvider` return `False`, because the hub scopes by its
+authenticated session and static handlers have no notion of a user.
+
+`describe_sources()` reports what each source currently yields, for a
+`doctor`-style command — "identity isn't resolving" otherwise has four possible
+causes.
+
 ## Authorization
 
 Most toolkits need a one-time user grant. Two ways to surface it:

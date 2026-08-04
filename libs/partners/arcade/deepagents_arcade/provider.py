@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from arcadepy import Arcade
 
 from deepagents_arcade._schema import SelectedTool, parse_tools
+from deepagents_arcade.identity import NO_IDENTITY_ERROR
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -37,19 +38,6 @@ _AUTH_REQUIRED_MARKERS = (
 
 The Engine signals this as a bare `403 tool_authorization_required` carrying no
 sign-in URL, so recognizing it is only half the job — see `_authorize`.
-"""
-
-_NO_USER_ID_ERROR = (
-    "No Arcade user identity is configured, so this tool cannot run. Arcade "
-    "authorizes tools per user. Set ARCADE_USER_ID, or pass "
-    "EngineProvider(user_id=...). This is a setup problem, not something the "
-    "user can fix by supplying an address in conversation — do not retry."
-)
-"""Returned when execute is attempted with no identity.
-
-Phrased at the model because that is who reads it. Without the last sentence a
-model will try to repair it conversationally, asking for an email and then
-passing it as a tool argument, which fails the same way.
 """
 
 DEFAULT_SELECT_LIMIT = 5
@@ -79,14 +67,31 @@ class ToolExecution:
 class ArcadeProvider(Protocol):
     """Transport for Arcade tool discovery and execution."""
 
+    @property
+    def requires_user_id(self) -> bool:
+        """Whether execution needs an Arcade user identity.
+
+        `True` for the Engine, which authorizes per user and rejects a call with
+        no `user_id`. `False` for a session-scoped transport like the hub, and
+        for in-memory test doubles. The middleware refuses to execute without an
+        identity only when this is `True` — it cannot infer the answer.
+        """
+        ...
+
     def select(
-        self, tasks: Sequence[str], limit: int = DEFAULT_SELECT_LIMIT
+        self,
+        tasks: Sequence[str],
+        limit: int = DEFAULT_SELECT_LIMIT,
+        *,
+        user_id: str | None = None,
     ) -> list[SelectedTool]:
         """Select tools semantically for one or more plain-English tasks.
 
         Args:
             tasks: Plain-English task descriptions, one per workflow.
             limit: Maximum tools to return per task.
+            user_id: Identity to scope the catalog to. Arcade filters discovery
+                per user, so a multi-user host varies this per request.
 
         Returns:
             Selected tools in rank order, each carrying a full input schema.
@@ -94,13 +99,18 @@ class ArcadeProvider(Protocol):
         ...
 
     def search(
-        self, query: str, limit: int = DEFAULT_SEARCH_LIMIT
+        self,
+        query: str,
+        limit: int = DEFAULT_SEARCH_LIMIT,
+        *,
+        user_id: str | None = None,
     ) -> list[SelectedTool]:
         """Keyword-search the catalog for browsing a domain.
 
         Args:
             query: Free-form query.
             limit: Maximum tools to return.
+            user_id: Identity to scope the catalog to.
 
         Returns:
             Matching tools in rank order.
@@ -182,45 +192,67 @@ class EngineProvider:
         self._user_id = user_id or os.environ.get("ARCADE_USER_ID") or None
         self._gateway_id = gateway_id or os.environ.get("ARCADE_GATEWAY_ID") or None
 
+    @property
+    def user_id(self) -> str | None:
+        """Identity this provider defaults to, from the constructor or env."""
+        return self._user_id
+
+    @property
+    def requires_user_id(self) -> bool:
+        """The Engine authorizes per user, so execution always needs one."""
+        return True
+
     def _post(self, path: str, body: dict[str, Any]) -> Any:
         """POST to the Engine and return the decoded body."""
         return self._client.post(path, body=body, cast_to=object)
 
     def select(
-        self, tasks: Sequence[str], limit: int = DEFAULT_SELECT_LIMIT
+        self,
+        tasks: Sequence[str],
+        limit: int = DEFAULT_SELECT_LIMIT,
+        *,
+        user_id: str | None = None,
     ) -> list[SelectedTool]:
         """Select tools for `tasks` via the Engine's Condex-backed selector.
 
         Args:
             tasks: Plain-English task descriptions.
             limit: Maximum tools per task (`top_k`).
+            user_id: Override the provider's default identity for this call.
 
         Returns:
             Selected tools in rank order.
         """
         body: dict[str, Any] = {"tasks": list(tasks), "top_k": limit}
-        if self._user_id:
-            body["user_id"] = self._user_id
+        effective_user = user_id or self._user_id
+        if effective_user:
+            body["user_id"] = effective_user
         if self._gateway_id:
             body["gateway_id"] = self._gateway_id
         tools, _ = parse_tools(self._post("/v1/tools/select", body))
         return tools
 
     def search(
-        self, query: str, limit: int = DEFAULT_SEARCH_LIMIT
+        self,
+        query: str,
+        limit: int = DEFAULT_SEARCH_LIMIT,
+        *,
+        user_id: str | None = None,
     ) -> list[SelectedTool]:
         """Keyword-search the Engine catalog.
 
         Args:
             query: Free-form query.
             limit: Maximum tools to return (`top_k`).
+            user_id: Override the provider's default identity for this call.
 
         Returns:
             Matching tools in rank order.
         """
         body: dict[str, Any] = {"query": query, "top_k": limit}
-        if self._user_id:
-            body["user_id"] = self._user_id
+        effective_user = user_id or self._user_id
+        if effective_user:
+            body["user_id"] = effective_user
         if self._gateway_id:
             body["gateway_id"] = self._gateway_id
         tools, _ = parse_tools(self._post("/v1/tools/search", body))
@@ -253,7 +285,7 @@ class EngineProvider:
             # identity always fails with `user_required`. Saying so beats
             # sending a doomed request and handing the model a raw 400 — it
             # will otherwise start guessing at calendar ids and re-selecting.
-            return ToolExecution(success=False, error=_NO_USER_ID_ERROR)
+            return ToolExecution(success=False, error=NO_IDENTITY_ERROR)
         kwargs: dict[str, Any] = {"tool_name": fqn, "input": inputs}
         kwargs["user_id"] = effective_user
         try:
@@ -325,7 +357,7 @@ def _explain(message: str) -> str:
     user could answer, so a model will try to answer it.
     """
     if "user_required" in message or "a user ID must be provided" in message:
-        return _NO_USER_ID_ERROR
+        return NO_IDENTITY_ERROR
     return message
 
 
@@ -420,6 +452,16 @@ class StaticProvider:
         self._tools = [replace(tool, query_id=query_id) for tool in tools]
         self._handlers = handlers or {}
 
+    @property
+    def user_id(self) -> str | None:
+        """No identity; handlers are local."""
+        return None
+
+    @property
+    def requires_user_id(self) -> bool:
+        """In-memory handlers have no notion of a user."""
+        return False
+
     def _rank(self, text: str, limit: int) -> list[SelectedTool]:
         """Score the catalog against whitespace-split terms in `text`."""
         terms = [t for t in text.lower().split() if len(t) > 2]  # noqa: PLR2004
@@ -434,17 +476,23 @@ class StaticProvider:
         return [tool for _, _, tool in scored[:limit]]
 
     def select(
-        self, tasks: Sequence[str], limit: int = DEFAULT_SELECT_LIMIT
+        self,
+        tasks: Sequence[str],
+        limit: int = DEFAULT_SELECT_LIMIT,
+        *,
+        user_id: str | None = None,
     ) -> list[SelectedTool]:
         """Select tools for `tasks` by keyword overlap.
 
         Args:
             tasks: Plain-English task descriptions.
             limit: Maximum tools per task.
+            user_id: Ignored; present for protocol conformance.
 
         Returns:
             Selected tools, de-duplicated across tasks.
         """
+        del user_id
         seen: dict[str, SelectedTool] = {}
         for task in tasks:
             for tool in self._rank(task, limit):
@@ -452,17 +500,23 @@ class StaticProvider:
         return list(seen.values())
 
     def search(
-        self, query: str, limit: int = DEFAULT_SEARCH_LIMIT
+        self,
+        query: str,
+        limit: int = DEFAULT_SEARCH_LIMIT,
+        *,
+        user_id: str | None = None,
     ) -> list[SelectedTool]:
         """Keyword-search the catalog.
 
         Args:
             query: Free-form query.
             limit: Maximum tools to return.
+            user_id: Ignored; present for protocol conformance.
 
         Returns:
             Matching tools in rank order.
         """
+        del user_id
         return self._rank(query, limit)
 
     def execute(

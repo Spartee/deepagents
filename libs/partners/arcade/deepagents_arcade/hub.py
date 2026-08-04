@@ -106,39 +106,66 @@ class HubProvider:
         self._names = names or HubToolNames()
         self._user_id = user_id
 
+    @property
+    def user_id(self) -> str | None:
+        """Identity hint this provider was built with, if any."""
+        return self._user_id
+
+    @property
+    def requires_user_id(self) -> bool:
+        """The hub derives identity from the authenticated MCP session."""
+        return False
+
     def select(
-        self, tasks: Sequence[str], limit: int = DEFAULT_SELECT_LIMIT
+        self,
+        tasks: Sequence[str],
+        limit: int = DEFAULT_SELECT_LIMIT,
+        *,
+        user_id: str | None = None,
     ) -> list[SelectedTool]:
         """Select tools for `tasks` via the hub's semantic selector.
 
         Args:
             tasks: Plain-English task descriptions.
             limit: Maximum tools per task.
+            user_id: Identity hint. The hub normally scopes by the authenticated
+                session, so this is advisory.
 
         Returns:
             Selected tools in rank order. Empty when the call fails — the
             middleware turns that into the profile's no-match guidance rather
             than an exception.
         """
-        payload = self._safe_call(
-            self._names.select, {"tasks": list(tasks), "limit": limit}
-        )
+        arguments: dict[str, Any] = {"tasks": list(tasks), "limit": limit}
+        effective_user = user_id or self._user_id
+        if effective_user:
+            arguments["user_id"] = effective_user
+        payload = self._safe_call(self._names.select, arguments)
         tools, _ = parse_tools(payload)
         return tools
 
     def search(
-        self, query: str, limit: int = DEFAULT_SEARCH_LIMIT
+        self,
+        query: str,
+        limit: int = DEFAULT_SEARCH_LIMIT,
+        *,
+        user_id: str | None = None,
     ) -> list[SelectedTool]:
         """Keyword-search the hub catalog.
 
         Args:
             query: Free-form query.
             limit: Maximum results.
+            user_id: Identity hint; advisory, as with `select`.
 
         Returns:
             Matching tools in rank order.
         """
-        payload = self._safe_call(self._names.search, {"query": query, "limit": limit})
+        arguments: dict[str, Any] = {"query": query, "limit": limit}
+        effective_user = user_id or self._user_id
+        if effective_user:
+            arguments["user_id"] = effective_user
+        payload = self._safe_call(self._names.search, arguments)
         tools, _ = parse_tools(payload)
         return tools
 

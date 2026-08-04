@@ -36,6 +36,7 @@ from langgraph.types import Command, interrupt
 
 from deepagents_arcade._names import find_candidates
 from deepagents_arcade._schema import SelectedTool, SelectedToolDict
+from deepagents_arcade.identity import NO_IDENTITY_ERROR, resolve_user_id
 from deepagents_arcade.profile import (
     TOOL_ROLES,
     DiscoveryProfile,
@@ -220,8 +221,12 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
                 profile's value.
             search_limit: Default limit for search. Defaults to the profile's
                 value.
-            user_id: Arcade user identity to execute as. Falls back to the
-                provider's own default.
+            user_id: Fallback Arcade identity for this agent instance. A
+                per-request identity from `runtime.context.arcade_user_id` or
+                `config["configurable"]["arcade_user_id"]` takes precedence, so a
+                server can set a default here and still vary it per user. When
+                every source is empty the provider's own default (or
+                `$ARCADE_USER_ID`) applies. See `identity.py`.
             include_system_prompt: Append the profile's guidance to the system
                 message. Discovery still works without it, less reliably.
             auth_mode: `"message"` hands the sign-in URL to the model as a tool
@@ -390,7 +395,9 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
         # bodies instead of the handlers here.
         role = self._profile.role_of(name)
         if role is not None:
-            return self._handle_meta(role, args, request.state, call_id)
+            return self._handle_meta(
+                role, args, request.state, call_id, self._identity(request)
+            )
 
         # A resolved tool belongs to someone else.
         if request.tool is not None:
@@ -402,7 +409,13 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
             if not catalog:
                 return None
             return self._not_found(name, catalog, call_id, name)
-        return self._executed(resolved, args, call_id, name)
+        return self._executed(resolved, args, call_id, name, self._identity(request))
+
+    def _identity(self, request: ToolCallRequest) -> str | None:
+        """Resolve the Arcade identity for this call."""
+        return resolve_user_id(
+            runtime=getattr(request, "runtime", None), fallback=self._user_id
+        )
 
     def _handle_meta(
         self,
@@ -410,21 +423,24 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
         args: dict[str, Any],
         state: Mapping[str, Any],
         call_id: str,
+        user_id: str | None,
     ) -> ToolMessage | Command:
         """Dispatch a meta-tool call by role."""
         if role == "select":
-            return self._do_select(args, call_id)
+            return self._do_select(args, call_id, user_id)
         if role == "search":
-            return self._do_search(args, call_id)
+            return self._do_search(args, call_id, user_id)
         if role == "schema":
             return self._do_schema(args, state, call_id)
-        return self._do_execute(args, state, call_id)
+        return self._do_execute(args, state, call_id, user_id)
 
     # ------------------------------------------------------------------
     # Role handlers
     # ------------------------------------------------------------------
 
-    def _do_select(self, args: dict[str, Any], call_id: str) -> Command:
+    def _do_select(
+        self, args: dict[str, Any], call_id: str, user_id: str | None
+    ) -> Command:
         """Select tools for the given tasks and promote them."""
         raw_tasks = args.get("tasks") or []
         tasks = (
@@ -433,18 +449,20 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
             else [str(raw_tasks)]
         )
         limit = _int_or(args.get("limit"), self._select_limit)
-        found = self._provider.select(tasks, limit)
+        found = self._provider.select(tasks, limit, user_id=user_id)
         return self._promote(
             found,
             call_id,
             empty_note=self._profile.render("no_match", tasks="; ".join(tasks)),
         )
 
-    def _do_search(self, args: dict[str, Any], call_id: str) -> ToolMessage:
+    def _do_search(
+        self, args: dict[str, Any], call_id: str, user_id: str | None
+    ) -> ToolMessage:
         """Search the catalog without promoting anything."""
         query = str(args.get("query", ""))
         limit = _int_or(args.get("limit"), self._search_limit)
-        found = self._provider.search(query, limit)
+        found = self._provider.search(query, limit, user_id=user_id)
         name = self._profile.name_of("search")
         if not found:
             content = self._profile.render("search_no_match", query=repr(query))
@@ -472,7 +490,11 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
         return self._promote(found, call_id, empty_note=note, found_note=note)
 
     def _do_execute(
-        self, args: dict[str, Any], state: Mapping[str, Any], call_id: str
+        self,
+        args: dict[str, Any],
+        state: Mapping[str, Any],
+        call_id: str,
+        user_id: str | None,
     ) -> ToolMessage:
         """Execute a discovered tool named explicitly by the model."""
         tool_name = str(args.get("tool_name", ""))
@@ -483,7 +505,7 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
         resolved = self._resolve(tool_name, catalog)
         if resolved is None:
             return self._not_found(tool_name, catalog, call_id, name)
-        return self._executed(resolved, inputs, call_id, name)
+        return self._executed(resolved, inputs, call_id, name, user_id)
 
     # ------------------------------------------------------------------
     # Shared behavior
@@ -624,9 +646,21 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
         inputs: dict[str, Any],
         call_id: str,
         message_name: str,
+        user_id: str | None,
     ) -> ToolMessage:
         """Run one tool and render its outcome for the model."""
-        result = self._run(selected, inputs)
+        needs_identity = getattr(self._provider, "requires_user_id", False)
+        if needs_identity and not (user_id or getattr(self._provider, "user_id", None)):
+            # Stop before a call that cannot succeed. The middleware knows every
+            # place identity can come from, so it gives the better message; the
+            # provider keeps its own guard for direct use.
+            return ToolMessage(
+                content=NO_IDENTITY_ERROR,
+                name=message_name,
+                tool_call_id=call_id,
+                status="error",
+            )
+        result = self._run(selected, inputs, user_id)
 
         if result.auth_required and self._auth_mode == "interrupt":
             # Hand the pause to the host. LangGraph re-executes this whole node
@@ -668,12 +702,14 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
             status="success",
         )
 
-    def _run(self, selected: SelectedTool, inputs: dict[str, Any]) -> ToolExecution:
+    def _run(
+        self, selected: SelectedTool, inputs: dict[str, Any], user_id: str | None
+    ) -> ToolExecution:
         """Execute one tool through the provider."""
         return self._provider.execute(
             selected.fqn,
             inputs,
-            user_id=self._user_id,
+            user_id=user_id,
             query_id=selected.query_id,
         )
 
