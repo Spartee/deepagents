@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from dataclasses import dataclass
@@ -449,7 +450,10 @@ def _show_savings(promoted: int, snap: dict[str, Any] | None) -> None:
     Figures come from scripts/measure_token_cost.py, so they are measured rather
     than estimated; only the arithmetic happens here.
     """
-    if not snap:
+    if not snap or not promoted:
+        # A turn that discovered nothing has nothing to report about discovery.
+        # The arithmetic still works, but "saved 1,043x" on a conversational
+        # reply is noise dressed as a result.
         return
     per_tool = float(snap.get("tokens_per_tool") or 0)
     catalog = int(snap.get("catalog_size") or 0)
@@ -468,14 +472,23 @@ def _show_savings(promoted: int, snap: dict[str, Any] | None) -> None:
     ratio = whole / sent if sent else 0
     plus = "+" if capped else ""
 
+    # Lead with the number, at full brightness. The detail and the caveat are
+    # supporting evidence and stay dim.
+    print(
+        f"  {_bold('saved')} {_green(_bold(format(saved, ',')))} "
+        f"{_bold('tool tokens this call')}  {_dim(f'({ratio:,.0f}x fewer)')}"
+    )
     print(
         _dim(
-            f"  tool tokens ~{sent:,} sent  {BULLET}  {whole:,}{plus} for all "
-            f"{catalog:,}{plus} tools  {BULLET}  saved ~{saved:,} ({ratio:,.0f}x)"
+            f"    {sent:,} advertised  vs  {whole:,}{plus} for the whole catalog"
+            f" of {catalog:,}{plus} tools"
         )
     )
     print(
-        _dim(f"  (all {catalog:,}{plus} would not fit the {CONTEXT_LIMIT:,} context)")
+        _dim(
+            f"    the whole catalog needs {whole // 1000:,}k tokens; the context"
+            f" holds {CONTEXT_LIMIT // 1000}k, so it was never bindable"
+        )
     )
 
 
@@ -508,6 +521,7 @@ class Session:
     snapshot: dict[str, Any] | None = None
     printed: int = 0
     known: int = 0
+    turns: int = 0
 
     def turn(self, payload: Any) -> None:
         """Run one turn, resuming through as many auth pauses as it takes."""
@@ -526,9 +540,35 @@ class Session:
             # A map, not a bare value: several tools can be waiting at once.
             payload = Command(resume=resume)
 
-    def ask(self, text: str) -> None:
-        """Send one user message."""
+    def ask(self, text: str, *, echo: bool = False) -> None:
+        """Send one user message.
+
+        `echo` repeats the prompt in the header, which the interactive loop does
+        not need — the user just typed it — but a one-shot run does.
+        """
+        self.turns += 1
+        _turn_header(self.turns, text if echo else None)
         self.turn({"messages": [HumanMessage(content=text)]})
+
+
+def _rule(width: int = 0) -> str:
+    """A horizontal rule sized to the terminal."""
+    columns = width or min(shutil.get_terminal_size((78, 24)).columns, 78)
+    return "─" * max(20, columns - 4)
+
+
+def _turn_header(number: int, prompt: str | None = None) -> None:
+    """Mark where one turn starts, so a long session stays scannable."""
+    print()
+    print(f"  {_dim(_rule())}")
+    label = _bold(f"turn {number}")
+    if prompt:
+        flat = " ".join(prompt.split())
+        shown = flat[:60] + ("…" if len(flat) > 60 else "")  # noqa: PLR2004
+        print(f"  {label}  {_dim(BULLET)}  {_bold(shown)}")
+    else:
+        print(f"  {label}")
+    print()
 
 
 def _banner(meta: set[str]) -> None:
@@ -579,7 +619,7 @@ def main() -> int:
 
     one_shot = " ".join(sys.argv[1:]).strip()
     if one_shot:
-        session.ask(one_shot)
+        session.ask(one_shot, echo=True)
         return 0
 
     _banner(session.meta)

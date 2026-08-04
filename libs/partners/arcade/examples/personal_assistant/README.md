@@ -16,7 +16,8 @@ staging-only, so `ARCADE_BASE_URL` matters.
 ## What a real run looks like
 
 ```
-  you > find the slack posting tool, don't run it, list its required params
+  ──────────────────────────────────────────────────────────────────────
+  turn 2  ·  find the slack posting tool, list its required params
 
   → arcade_select_tools  tasks=[Post a message to a Slack channel]
   ✓ 4 now callable  Slack_SendMessage, SlackApi_SendSlackMessage +2
@@ -30,10 +31,15 @@ staging-only, so `ARCADE_BASE_URL` matters.
   Sends a message to a Slack channel, DM, or multi-person conversation.
 
   4 tools discovered  ·  Slack 1  SlackApi 3
-  tool tokens ~4,294 sent  ·  1,511,749+ for all 5,000+ tools  ·  saved ~1,507,455 (352x)
-  (all 5,000+ would not fit the 200,000 context)
-  9.4s
+  saved 1,507,455 tool tokens this call  (352x fewer)
+    4,294 advertised  vs  1,511,749+ for the whole catalog of 5,000+ tools
+    the whole catalog needs 1,511k tokens; the context holds 200k, so it was never bindable
+  5.6s
 ```
+
+Each turn opens with a rule and a bold header, so a long session stays scannable.
+One-shot runs echo the prompt in the header; the interactive loop does not, since
+you just typed it.
 
 Cyan is the fixed discovery surface, green is a tool that only exists because it
 was just selected. That distinction is the point of the integration, so the
@@ -62,10 +68,13 @@ terminal is worse. The model's own reply carries the content.
 
 ### The savings line
 
-Figures come from `scripts/measure_token_cost.py`, so they are measured rather
-than estimated — only the arithmetic happens in the example.
+The saving leads, in bold, because it is the result. The two dim lines under it are
+supporting evidence. Figures come from `scripts/measure_token_cost.py`, so they are
+measured rather than estimated — only the arithmetic happens in the example. The
+line is suppressed on a turn that discovered nothing, since "saved 1,043x" on a
+conversational reply is noise dressed as a result.
 
-The second line matters as much as the first. Binding the whole catalog is not
+The caveat matters as much as the number. Binding the whole catalog is not
 merely expensive: at 302 tokens per definition it exceeds the model's context, so
 it cannot run at all. The "352x saving" is therefore against a hypothetical, and
 the output says so rather than implying anyone could have shipped the
