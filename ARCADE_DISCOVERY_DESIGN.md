@@ -466,6 +466,42 @@ know that asking for fewer results yields different ones. Either `top_k` should
 be a pure cutoff applied after ranking, or the retrieval depth should be a
 separate parameter from the return count.
 
+### Found by measuring a latency claim: async serialized every tool call
+
+A 151-second assistant turn made seven sequential web searches. I said the lever
+was parallelism rather than tokens, and that LangGraph runs parallel tool calls
+concurrently. The first half was right and the second was worth checking, because
+if it were false the lever moved.
+
+It is true — and it exposed the opposite defect. Eight parallel calls of 0.5s each:
+
+| Entry point | Wall clock | Verdict |
+|---|---|---|
+| `invoke` | 0.55s | concurrent (LangGraph threads sync tools) |
+| `ainvoke` | **4.09s** | **fully serial** |
+
+`ArcadeProvider` is a synchronous protocol and `awrap_tool_call` called it
+straight from the event loop, blocking it. So the host most likely to use
+`ainvoke` — a server — got the serial path, while the CLI got concurrency. Exactly
+backwards.
+
+Fixed by offloading interception to a worker thread with `asyncio.to_thread`.
+Async now matches sync at 0.56s. The risk worth checking before trusting a
+one-line fix was `interrupt()`: LangGraph's pause uses task-local state, and
+raising it from a thread could plausibly have broken. It does not — the interrupt
+escapes the thread, carries its id, resumes, and the retry succeeds. Verified,
+and pinned by `tests/unit_tests/test_concurrency.py`, which uses a real clock and
+fails if the async path returns to serial.
+
+The other half of the latency is the model's choice: seven searches arrived one
+per turn, and only a single message carrying several tool calls runs concurrently.
+The assistant profile now asks for independent reads to be batched and writes to
+stay sequential. In two live runs the model did batch three searches into one
+turn, including without the word "parallel" in the request — but Sonnet batches
+independent reads reasonably well unprompted, so that observation does not isolate
+the guidance's contribution. Treat the prompt half as plausible and unmeasured;
+the `to_thread` half is measured.
+
 ### Note on environments
 
 Engine tool select/search are **staging-only** — `api.bosslevel.dev`, not

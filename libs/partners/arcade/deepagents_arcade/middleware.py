@@ -26,6 +26,7 @@ what lets their definitions be pure data rather than decorated functions.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired
 
@@ -372,6 +373,13 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
     ) -> ToolMessage | Command:
         """Async variant of `wrap_tool_call`.
 
+        The interception runs in a worker thread. `ArcadeProvider` is a
+        synchronous protocol, so calling it directly from the event loop blocks
+        it, and LangGraph's concurrent tool calls then complete one at a time.
+        Measured: eight parallel calls of 0.5s each took 0.55s under `invoke`
+        and 4.09s under `ainvoke` before this — a server, which is exactly the
+        host that would use `ainvoke`, got the serial path.
+
         Args:
             request: The tool call to run.
             handler: Downstream async handler.
@@ -379,7 +387,7 @@ class ArcadeMiddleware(AgentMiddleware[ArcadeState, Any, Any]):
         Returns:
             The tool result.
         """
-        intercepted = self._intercept(request)
+        intercepted = await asyncio.to_thread(self._intercept, request)
         return intercepted if intercepted is not None else await handler(request)
 
     def _intercept(self, request: ToolCallRequest) -> ToolMessage | Command | None:
