@@ -59,6 +59,23 @@ uv sync --group examples
 Without it the example falls back to a small renderer covering the constructs a
 reply actually uses, so nothing is required to run it.
 
+### Errors show the part you can act on
+
+Arcade errors lead with a code and SDK boilerplate and put the useful sentence
+third, so truncating from the front shows only noise. A real session displayed
+
+```
+✗ GoogleSheets_CreateOrEditSpreadsheet Error from GoogleSheets_CreateOrEditSpread…
+```
+
+and hid both `Spreadsheet not found: PLACEHOLDER` and a follow-up naming the exact
+tool that would have fixed it. The model saw all 674 characters and recovered on
+its third attempt; the person watching learned nothing. Now:
+
+```
+✗ GoogleSheets_CreateOrEditSpreadsheet  Spreadsheet not found: PLACEHOLDER
+```
+
 ### Tool results are summarised structurally
 
 `{events: [3 items], nextPageToken: 'abc'}`, not the first 110 characters of a

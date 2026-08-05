@@ -355,6 +355,37 @@ def _promoted_names(content: str) -> list[str]:
     ]
 
 
+ERROR_WIDTH = 150
+"""Error text shown before eliding. Generous on purpose — see `_error_line`."""
+
+_ERROR_NOISE = re.compile(
+    r"^(?:Error from \S+?: )?"  # we already print the tool name
+    r"(?:\[[A-Z_]+\]\s*)?"  # [TOOL_RUNTIME_FATAL] and friends
+    r"(?:\w*Error during execution of tool '[^']*':\s*)?"  # SDK boilerplate
+    r"(?:\w*Error:\s*)?"
+)
+"""Prefixes that carry no information a reader of one line needs."""
+
+
+def _error_line(name: str, content: str) -> str:
+    """Reduce an error to the part a human can act on.
+
+    Arcade errors lead with a code and SDK boilerplate and put the useful
+    sentence third. Truncating from the front therefore shows only the noise: a
+    real session displayed `[TOOL_RUNTIME_FATAL] ToolExecutionError during ` and
+    hid `Spreadsheet not found: PLACEHOLDER`, plus a follow-up naming the exact
+    tool that would fix it. The model saw all 674 characters and recovered; the
+    person watching learned nothing.
+    """
+    body = content.strip()
+    body = body.removeprefix(f"Error from {name}: ")
+    first = next((line.strip() for line in body.splitlines() if line.strip()), "")
+    first = _ERROR_NOISE.sub("", first, count=1).strip() or body[:ERROR_WIDTH]
+    if len(first) > ERROR_WIDTH:
+        first = first[: ERROR_WIDTH - 1].rstrip() + "…"
+    return first
+
+
 def _show_tool_result(message: ToolMessage, meta: dict[str, str]) -> None:
     """Summarise a tool result in one line.
 
@@ -366,8 +397,7 @@ def _show_tool_result(message: ToolMessage, meta: dict[str, str]) -> None:
     name = str(message.name or "")
     content = str(message.content)
     if message.status == "error":
-        head = " ".join(content.split()).split(". ")[0][:96]
-        print(f"  {_red(CROSS)} {_dim(name)} {_red(head)}")
+        print(f"  {_red(CROSS)} {_dim(name)}  {_red(_error_line(name, content))}")
         return
     role = meta.get(name)
     if role in {"select", "search", "schema"}:
