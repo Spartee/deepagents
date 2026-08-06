@@ -129,4 +129,6 @@ filterwarnings = []
     "T201",     # print is the output of a demo
     "INP001",   # examples are scripts, not a package
     "ARG002",   # fake-model signatures must match BaseChatModel
+    "S101",     # an example that asserts what it claims is one that can't rot
+    "TC003",    # runtime annotations on a pydantic model
 ]

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from deepagents import create_deep_agent
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -27,6 +27,9 @@ from langchain_core.tools import StructuredTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from deepagents_arcade import ArcadeMiddleware, SelectedTool, StaticProvider
+
+if TYPE_CHECKING:
+    from langchain_core.callbacks import CallbackManagerForLLMRun
 
 CATALOG_SIZE = 60
 TOOLKITS = ("Slack", "Gmail", "GoogleCalendar", "GitHub", "Notion", "Linear")
@@ -80,8 +83,14 @@ class RecordingModel(BaseChatModel):
         self._bound = list(tools)
         return self
 
-    def _generate(self, messages: list[BaseMessage], **kwargs: Any) -> ChatResult:
-        del kwargs
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        del stop, run_manager, kwargs
         system = messages[0].content if messages else ""
         tool_defs = []
         for t in self._bound:

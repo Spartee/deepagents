@@ -11,6 +11,7 @@ from collections.abc import Iterator, Sequence
 from typing import Any
 
 from deepagents import create_deep_agent
+from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -140,8 +141,14 @@ class ScriptedModel(BaseChatModel):
         self.seen_tools.append(names)
         return self
 
-    def _generate(self, messages: list[BaseMessage], **kwargs: Any) -> ChatResult:
-        del messages, kwargs
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        del messages, stop, run_manager, kwargs
         return ChatResult(generations=[ChatGeneration(message=next(self.script))])
 
     @property

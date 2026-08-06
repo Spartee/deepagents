@@ -30,10 +30,17 @@ import statistics
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from anthropic.types import MessageParam
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "tests" / "integration_tests"))
+_ENV_LOADER = HERE.parent / "tests" / "integration_tests"
+sys.path.insert(0, str(_ENV_LOADER))
+"""`--refresh` needs the same `.env` the integration tests use. Importing that
+conftest is the least-duplicated way to get it; the path insertion above is why
+the import inside `measure` resolves at all."""
 
 CACHE_WRITE_MULTIPLIER = 1.25
 """A cache write bills above plain input. Anthropic's published ratio."""
@@ -129,7 +136,7 @@ def measure(snapshot: Path, *, refresh: bool) -> Measured:
 
     import os
 
-    import conftest  # noqa: F401  # loads .env
+    import conftest  # noqa: F401  # ty: ignore[unresolved-import]  # loads .env
     from anthropic import Anthropic
     from arcadepy import Arcade
     from langchain_core.utils.function_calling import convert_to_openai_tool
@@ -147,7 +154,7 @@ def measure(snapshot: Path, *, refresh: bool) -> Measured:
         api_key=os.environ["ARCADE_API_KEY"],
         base_url=os.environ.get("ARCADE_BASE_URL"),
     )
-    msgs = [{"role": "user", "content": "hi"}]
+    msgs: list[MessageParam] = [{"role": "user", "content": "hi"}]
     floor = an.messages.count_tokens(model=model, messages=msgs).input_tokens
 
     def count(tools: Any = None, system: str | None = None) -> int:

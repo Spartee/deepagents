@@ -34,7 +34,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 from deepagents import create_deep_agent
@@ -364,6 +364,9 @@ _ERROR_NOISE = re.compile(
     r"(?:\w*Error during execution of tool '[^']*':\s*)?"  # SDK boilerplate
     r"(?:\w*Error:\s*)?"
 )
+
+if TYPE_CHECKING:
+    from anthropic.types import MessageParam, ToolParam
 """Prefixes that carry no information a reader of one line needs."""
 
 
@@ -508,10 +511,12 @@ def _count_tool_tokens(defs: list[dict[str, Any]]) -> int | None:
             # bypass a proxy — becomes an empty base URL and every call fails.
             base_url=os.environ.get("ANTHROPIC_BASE_URL") or DEFAULT_API_BASE,
         )
-        msgs = [{"role": "user", "content": "x"}]
+        msgs: list[MessageParam] = [{"role": "user", "content": "x"}]
         floor = client.messages.count_tokens(model=COUNT_MODEL, messages=msgs)
+        # `defs` are Anthropic-shaped tool dicts already; the cast only tells the
+        # type checker that, since they are assembled from JSON rather than typed.
         full = client.messages.count_tokens(
-            model=COUNT_MODEL, messages=msgs, tools=defs
+            model=COUNT_MODEL, messages=msgs, tools=cast("list[ToolParam]", defs)
         )
     except Exception as exc:  # noqa: BLE001 - a cost readout must not break a turn
         # Say why. A figure that silently disappears is worse than no figure:

@@ -112,8 +112,18 @@ uv run python examples/profile_override.py
 |---|---|---|
 | `examples/promotion_demo.py` | no | The two-turn loop, printed turn by turn |
 | `examples/profile_override.py` | no | Renaming every tool via a YAML overlay |
+| `examples/multi_user_server.py` | no | One agent, many users: per-request identity and parallel tool calls, both asserted |
+| `examples/live_agent.py` | yes | Smallest real-model, real-Engine run — start here |
 | `examples/personal_assistant/` | yes | A full assistant: skills, memory, auth interrupts, REPL |
-| `examples/live_agent.py` | yes | Smallest real-model, real-Engine run |
+
+The three that need no credentials run in a few seconds and assert what they
+demonstrate, so they double as executable documentation:
+
+```bash
+uv run python examples/promotion_demo.py
+uv run python examples/profile_override.py
+uv run python examples/multi_user_server.py
+```
 
 [`examples/personal_assistant/`](examples/personal_assistant/) is the one to read
 if you want to see the integration used in anger — a skill that names no tools,
@@ -279,6 +289,61 @@ message path rather than pausing again.
 
 Both live in LangGraph state, so they checkpoint with the thread and are visible
 to `wrap_model_call` without scanning message history.
+
+## API reference
+
+Everything below is exported from `deepagents_arcade`. Nothing else is public.
+
+### Middleware
+
+| Name | Purpose |
+|---|---|
+| `ArcadeMiddleware(*, provider, profile=None, max_promoted=None, select_limit=None, search_limit=None, user_id=None, include_system_prompt=True, auth_mode="message")` | The integration. Only `provider` is required; the `None` defaults fall through to the profile's `defaults`, so a YAML overlay can set them instead. |
+| `ArcadeState` | `TypedDict` of the two state keys above. Extend your own state schema with it if you read them directly. |
+
+### Providers
+
+A provider is where tools come from. The protocol is three methods — `select`,
+`search`, `execute` — plus a `requires_user_id` property, so a custom backend
+does not need to subclass anything.
+
+| Name | Purpose |
+|---|---|
+| `ArcadeProvider` | The `Protocol`. Implement it for a backend that is neither the Engine nor the hub. |
+| `EngineProvider(*, api_key=None, base_url=None, user_id=None, gateway_id=None, client=None)` | Arcade Engine over REST. Reads `ARCADE_API_KEY`, `ARCADE_BASE_URL`, `ARCADE_USER_ID`, `ARCADE_GATEWAY_ID` when an argument is omitted. |
+| `HubProvider(*, caller, names=None, user_id=None)` | The Arcade Agent Hub over MCP. Takes a `ToolCaller` rather than owning the session, so it works with whatever MCP client you already have. |
+| `StaticProvider(tools, handlers=None, *, query_id=...)` | A fixed catalog. What the offline examples and most of the test suite use. |
+| `ToolCaller` | Callable protocol for the one thing `HubProvider` needs: `(name: str, arguments: dict) -> Any`. |
+| `HubToolNames(select=..., search=..., execute=...)` | The hub's tool names, if yours differ from the defaults. |
+| `SelectedTool(fqn, name, description, input_schema={}, toolkit="", requires_auth=False, query_id="")` | One discovered tool. `fqn` is Arcade's versioned identifier; `name` is what the model calls. |
+| `ToolExecution(success, value=None, error="", auth_required=False, auth_url="")` | One execution result. Set `auth_required` and `auth_url` to trigger the sign-in path. |
+| `SelectedToolDict` | `TypedDict` form of `SelectedTool`, for JSON payloads. |
+| `parse_tools(payload) -> (tools, query_id)` | Parse an Arcade select/search response. Tolerates the several shapes the Engine and hub return. |
+
+### Profiles
+
+| Name | Purpose |
+|---|---|
+| `load_profile(*overrides, env_var=PROFILE_ENV_VAR, include_default_layers=True)` | Resolve the profile. Overrides are mappings or paths, deep-merged left to right over the bundled default. Pass `include_default_layers=False` to ignore user config and the environment — what the tests do for isolation. |
+| `DiscoveryProfile(version, mode, system_prompt, tools, templates={}, defaults=...)` | A resolved profile. `name_of(role)`, `role_of(name)`, `tool(role)`, `render(template, **vars)`. |
+| `MetaTool(role, name, description, input_schema)` | One meta-tool as declared in YAML. |
+| `Defaults(max_promoted=16, select_limit=5, search_limit=10, digest_description_limit=160, max_candidate_hints=5)` | The numeric knobs, overridable per profile or per `ArcadeMiddleware`. |
+| `ToolRole` / `TOOL_ROLES` | `"select" \| "search" \| "schema" \| "execute"`. Bind to these, never to names. |
+| `ProfileError` | Raised for a malformed profile, a missing role, or a `mode` this package does not implement. |
+| `PROFILE_ENV_VAR` | `"ARCADE_DISCOVERY_PROFILE"` — a path to a YAML overlay. |
+| `REQUIRED_TEMPLATES` | The 13 template keys the middleware renders. `missing_templates` checks a profile against them. |
+| `describe_layers(env_var=...)` | Which layers would be loaded, in order. For diagnostics. |
+| `missing_templates(profile, required)` | Template keys `required` but absent. |
+
+### Identity
+
+| Name | Purpose |
+|---|---|
+| `ArcadeContext(arcade_user_id=None)` | Pass as `context_schema=ArcadeContext` and then `context=ArcadeContext(arcade_user_id=...)` per `invoke`. The right seam for a server. |
+| `resolve_user_id(*, runtime=None, fallback=None)` | The resolution order, if you need it yourself: context → config → fallback → environment. |
+| `describe_sources(*, runtime=None, middleware_user_id=None, provider_user_id=None)` | What each source currently holds. For an error message or a health check. |
+| `USER_ID_CONTEXT_ATTR`, `USER_ID_CONFIG_KEY`, `USER_ID_ENV_VAR` | `"arcade_user_id"`, `"arcade_user_id"`, `"ARCADE_USER_ID"`. |
+| `NO_IDENTITY_ERROR` | What a tool returns when no identity resolved. Written at the *model*, telling it not to retry and not to ask the user — the failure is the host's to fix. |
 
 ## Development
 
